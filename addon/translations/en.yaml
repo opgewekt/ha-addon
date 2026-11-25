@@ -1,0 +1,9 @@
+configuration:
+  provisioning_secret:
+    name: Provisioning secret
+    description: >-
+      The installer company's secret from the Opgewekt portal. Needed once, to
+      register this box.
+  platform_url:
+    name: Platform URL
+    description: Leave as is, unless Opgewekt asks you to change it.

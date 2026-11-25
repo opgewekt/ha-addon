@@ -1,0 +1,75 @@
+name: CI
+
+# Runs on the self-hosted Forgejo runner on jorge (Apple Silicon, OrbStack),
+# like the platform's CI. Every push and pull request runs the tests and
+# builds the add-on image for the Pi (linux/arm64, native on jorge).
+# Publishing the image to the GitHub Container Registry comes later.
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+jobs:
+  prepare:
+    name: CI image
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos
+    steps:
+      - name: Clone
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf src && mkdir src && cd src
+          git init -q
+          git fetch -q --depth 1 "${GITHUB_SERVER_URL/https:\/\//https://x:${GITHUB_TOKEN}@}/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Build CI image
+        run: docker build -t opgewekt-addon-ci:latest -f src/.forgejo/ci/Dockerfile src/.forgejo/ci
+
+  test:
+    name: Test
+    needs: prepare
+    runs-on: ubuntu-latest
+    container:
+      image: opgewekt-addon-ci:latest
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v5
+      - run: mix deps.get
+      - run: mix format --check-formatted
+      - run: mix compile --warnings-as-errors
+      - run: mix test
+
+  image:
+    name: Add-on image
+    needs: test
+    runs-on: macos
+    steps:
+      - name: Clone
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf src && mkdir src && cd src
+          git init -q
+          git fetch -q --depth 1 "${GITHUB_SERVER_URL/https:\/\//https://x:${GITHUB_TOKEN}@}/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cd src
+          version=$(sed -n 's/^version: "\(.*\)"$/\1/p' addon/config.yaml)
+          docker build --platform linux/arm64 --build-arg BUILD_VERSION="$version" -t "opgewekt-addon:$version" .
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          cd src
+          version=$(sed -n 's/^version: "\(.*\)"$/\1/p' addon/config.yaml)
+          docker run --rm --platform linux/arm64 -e OPGEWEKT_DATA_DIR=/tmp "opgewekt-addon:$version" \
+            /app/bin/opgewekt_agent eval 'IO.puts(Application.spec(:opgewekt_agent, :vsn))' | grep -qx "$version"

@@ -1,0 +1,9 @@
+configuration:
+  provisioning_secret:
+    name: Registratiegeheim
+    description: >-
+      Het geheim van het installatiebedrijf uit het Opgewekt-portaal. Eén keer
+      nodig, om deze box te registreren.
+  platform_url:
+    name: Platform-URL
+    description: Laat dit staan, tenzij Opgewekt vraagt om het te wijzigen.

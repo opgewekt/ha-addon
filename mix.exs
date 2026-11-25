@@ -1,0 +1,49 @@
+defmodule OpgewektAgent.MixProject do
+  use Mix.Project
+
+  # Must equal `version` in addon/config.yaml (checked by a test)
+  @version "0.1.0"
+
+  def project do
+    [
+      app: :opgewekt_agent,
+      version: @version,
+      elixir: "~> 1.19",
+      start_permanent: Mix.env() == :prod,
+      deps: deps(),
+      aliases: aliases(),
+      releases: releases()
+    ]
+  end
+
+  def application do
+    [
+      extra_applications: [:logger],
+      mod: {OpgewektAgent.Application, []}
+    ]
+  end
+
+  defp deps do
+    []
+  end
+
+  defp aliases do
+    [
+      precommit: ["compile --warnings-as-errors", "deps.unlock --unused", "format", "test"]
+    ]
+  end
+
+  def cli do
+    [preferred_envs: [precommit: :test]]
+  end
+
+  defp releases do
+    [
+      opgewekt_agent: [
+        include_executables_for: [:unix],
+        # The add-on's image only runs on the Pi (aarch64, musl)
+        strip_beams: true
+      ]
+    ]
+  end
+end

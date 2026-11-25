@@ -1,0 +1,9 @@
+configuration:
+  provisioning_secret:
+    name: Secret d'enregistrement
+    description: >-
+      Le secret de l'entreprise d'installation, depuis le portail Opgewekt.
+      Nécessaire une seule fois, pour enregistrer cette box.
+  platform_url:
+    name: URL de la plateforme
+    description: Ne la modifiez que si Opgewekt vous le demande.

@@ -1,0 +1,23 @@
+# Home Assistant add-on configuration. See
+# https://developers.home-assistant.io/docs/add-ons/configuration
+#
+# `image` is added once the images are published to the GitHub Container
+# Registry (phase 3 decision 2); until then Home Assistant can't install it
+# from a repository.
+name: Opgewekt
+version: "0.1.0"
+slug: opgewekt
+description: Connects this home's energy devices to Opgewekt.
+url: https://opgewekt.ai
+arch:
+  - aarch64
+init: false
+startup: application
+boot: auto
+# Reads and controls devices through Home Assistant's API (Supervisor token)
+homeassistant_api: true
+options:
+  platform_url: https://app.opgewekt.ai
+schema:
+  provisioning_secret: password?
+  platform_url: url
