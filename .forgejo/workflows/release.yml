@@ -1,0 +1,70 @@
+name: Release
+
+# Publishes a release when a tag `vX.Y.Z` is pushed on jorge:
+#
+#   1. builds the add-on image for the Pi (linux/arm64) and pushes it to
+#      ghcr.io/opgewekt/aarch64-addon-opgewekt:X.Y.Z;
+#   2. only then pushes the tagged commit to github.com/opgewekt/ha-addon
+#      (master and the tag), so Home Assistant never sees a version whose
+#      image doesn't exist yet.
+#
+# Needs, in this repository's settings on Forgejo:
+#   - secret GHCR_TOKEN: a GitHub token of the opgewekt organisation with
+#     "write:packages" and push access to opgewekt/ha-addon;
+#   - variable GHCR_USER: the GitHub user that owns the token.
+# The tag must equal `version` in addon/config.yaml (and mix.exs).
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  publish:
+    name: Publish
+    runs-on: macos
+    steps:
+      - name: Clone
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf src && mkdir src && cd src
+          git init -q
+          git fetch -q "${GITHUB_SERVER_URL/https:\/\//https://x:${GITHUB_TOKEN}@}/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Check the version
+        run: |
+          set -euo pipefail
+          cd src
+          version=$(sed -n 's/^version: "\(.*\)"$/\1/p' addon/config.yaml)
+          test "v$version" = "${GITHUB_REF_NAME}" || { echo "Tag ${GITHUB_REF_NAME} != config.yaml version $version"; exit 1; }
+          grep -q "@version \"$version\"" mix.exs || { echo "mix.exs has another version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cd src
+          docker build --platform linux/arm64 --build-arg BUILD_VERSION="$VERSION" \
+            -t "ghcr.io/opgewekt/aarch64-addon-opgewekt:$VERSION" .
+
+      - name: Push the image
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GHCR_USER: ${{ vars.GHCR_USER }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          docker push "ghcr.io/opgewekt/aarch64-addon-opgewekt:$VERSION"
+          docker logout ghcr.io
+
+      - name: Publish the add-on repository
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GHCR_USER: ${{ vars.GHCR_USER }}
+        run: |
+          set -euo pipefail
+          cd src
+          remote="https://${GHCR_USER}:${GHCR_TOKEN}@github.com/opgewekt/ha-addon.git"
+          git push -q "$remote" "HEAD:refs/heads/master"
+          git push -q "$remote" "HEAD:refs/tags/${GITHUB_REF_NAME}"
