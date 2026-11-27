@@ -4,8 +4,10 @@ defmodule OpgewektAgent.HA.Inventory do
   map them to devices.
 
   Only what energy management can use, to keep a home's privacy: sensors
-  with an electrical or battery device class or unit, and the controllable
-  domains `number`, `select` and `switch`. Lights, cameras, people, phones'
+  with an electrical or battery device class or unit, the controllable
+  domains `number`, `select`, `switch`, `button` and `input_button`, and
+  Opgewekt's own scripts (`script.opgewekt_*`, the battery modes of a control
+  configuration; other scripts stay home). Lights, cameras, people, phones'
   locations and the like stay home.
 
   The hash is SHA-256 of the canonical JSON (entities sorted by id), so the
@@ -14,7 +16,7 @@ defmodule OpgewektAgent.HA.Inventory do
 
   @sensor_classes ~w(power energy battery current voltage frequency power_factor apparent_power reactive_power)
   @sensor_units ~w(W kW MW Wh kWh MWh % A mA V VA var Hz)
-  @control_domains ~w(number select switch)
+  @control_domains ~w(number select switch button input_button)
 
   @doc """
   Builds the inventory from Home Assistant states (`get_states` format) and,
@@ -39,6 +41,9 @@ defmodule OpgewektAgent.HA.Inventory do
     case domain(entity_id) do
       domain when domain in @control_domains ->
         true
+
+      "script" ->
+        String.starts_with?(entity_id, "script.opgewekt_")
 
       "sensor" ->
         attributes["device_class"] in @sensor_classes or

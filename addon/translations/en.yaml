@@ -7,3 +7,7 @@ configuration:
   platform_url:
     name: Platform URL
     description: Leave as is, unless Opgewekt asks you to change it.
+  control:
+    name: Control
+    description: >-
+      off: only read, write nothing (default). dry_run: decide, but only log what would be written. on: control the devices and run the tests that write. Switch to on only during commissioning, on Opgewekt's instruction.
