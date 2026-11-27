@@ -1,0 +1,6 @@
+# Home Assistant add-on repository. Installers add
+# https://github.com/opgewekt/ha-addon in Home Assistant (Settings → Add-ons
+# → Add-on store → Repositories); the add-on itself is in addon/.
+name: Opgewekt
+url: https://github.com/opgewekt/ha-addon
+maintainer: Opgewekt

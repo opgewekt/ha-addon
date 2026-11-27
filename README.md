@@ -17,7 +17,8 @@ locally.
 | `lib/` | The agent (Elixir, application `opgewekt_agent`) |
 | `addon/` | Home Assistant add-on metadata: `config.yaml`, translations, `DOCS.md` |
 | `Dockerfile` | The add-on image: an Elixir release for aarch64 (Alpine) |
-| `.forgejo/` | CI on jorge: tests and the image build |
+| `.forgejo/` | CI on jorge: tests and the image build; the release workflow |
+| `repository.yaml` | Makes the GitHub repository a Home Assistant add-on repository |
 
 ## Development
 
@@ -33,3 +34,22 @@ docker build --platform linux/arm64 -t opgewekt-addon .
 
 State lives in `/data` on the Pi (`OPGEWEKT_DATA_DIR` overrides it), with
 the add-on options in `/data/options.json`.
+
+## Releasing
+
+Development happens on jorge (`origin`); releases are public on GitHub.
+
+1. Raise the version in `mix.exs` and `addon/config.yaml` (a test checks
+   they're equal), merge to `master`.
+2. Tag the merge commit `vX.Y.Z` and push the tag to jorge.
+3. `.forgejo/workflows/release.yml` builds the image, pushes it to
+   `ghcr.io/opgewekt/aarch64-addon-opgewekt:X.Y.Z`, then pushes `master`
+   and the tag to `github.com/opgewekt/ha-addon`. Home Assistant shows the
+   update.
+
+Installers add `https://github.com/opgewekt/ha-addon` as an add-on
+repository in Home Assistant once.
+
+The first time, make the package public on GitHub (organisation opgewekt →
+Packages → `aarch64-addon-opgewekt` → Package settings → Change
+visibility), or Home Assistant can't pull it.

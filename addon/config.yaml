@@ -1,9 +1,9 @@
 # Home Assistant add-on configuration. See
 # https://developers.home-assistant.io/docs/add-ons/configuration
 #
-# `image` is added once the images are published to the GitHub Container
-# Registry (phase 3 decision 2); until then Home Assistant can't install it
-# from a repository.
+# Home Assistant pulls the prebuilt image for this version from the GitHub
+# Container Registry (published by .forgejo/workflows/release.yml), so the
+# Pi never builds anything.
 name: Opgewekt
 version: "0.1.0"
 slug: opgewekt
@@ -11,6 +11,7 @@ description: Connects this home's energy devices to Opgewekt.
 url: https://opgewekt.ai
 arch:
   - aarch64
+image: ghcr.io/opgewekt/{arch}-addon-opgewekt
 init: false
 startup: application
 boot: auto
