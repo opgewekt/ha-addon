@@ -33,6 +33,20 @@ modbus:
     type: tcp
     host: 192.168.1.148 # the inverter's address
     port: 502
+    # Home Assistant doesn't load a Modbus hub without entities. This one
+    # reads the battery's state of charge over Modbus: it shows the
+    # connection works (it should match the SMA integration's value)
+    sensors:
+      - name: "Opgewekt SMA battery charge (Modbus)"
+        unique_id: opgewekt_sma_modbus_battery_soc
+        slave: 3 # the inverter's Modbus unit id
+        address: 30845 # Bat.ChaStt, state of charge in %
+        input_type: holding
+        data_type: uint32
+        unit_of_measurement: "%"
+        device_class: battery
+        state_class: measurement
+        scan_interval: 60
 
 script:
   # Writes the inverter's battery control registers. Used by the mode
