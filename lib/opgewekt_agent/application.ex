@@ -11,11 +11,18 @@ defmodule OpgewektAgent.Application do
     Logger.info("Opgewekt agent #{OpgewektAgent.version()} starting")
 
     children =
-      [Status, Store, OpgewektAgent.HA] ++
+      [Status, Store, OpgewektAgent.Events, OpgewektAgent.HA] ++
+        telemetry() ++
         status_page() ++
         platform_link()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: OpgewektAgent.Supervisor)
+  end
+
+  defp telemetry do
+    if Application.get_env(:opgewekt_agent, :telemetry, true),
+      do: [OpgewektAgent.Telemetry],
+      else: []
   end
 
   defp status_page do

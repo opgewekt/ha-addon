@@ -18,7 +18,9 @@ defmodule OpgewektAgent.Status do
     plan_expires_at: nil,
     control: "off",
     home_assistant: nil,
-    ha_version: nil
+    ha_version: nil,
+    telemetry_waiting: 0,
+    telemetry_sent_at: nil
   }
 
   def start_link(opts),

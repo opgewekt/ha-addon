@@ -13,6 +13,7 @@ defmodule OpgewektAgent.Platform.Session do
     * `{:status, map}` - update the status page
     * `{:log, level, text}` - log a line
     * `:send_inventory` - send Home Assistant's inventory, if it has one
+    * `:deliver` - send buffered telemetry and events (the box is linked)
     * `{:run_reading_test, run}` - run a read-only commissioning test
       (`OpgewektAgent.Commissioning`) and report it with `test_finished/2`
     * `{:cancel_test, test_id}` - stop a running test
@@ -43,6 +44,7 @@ defmodule OpgewektAgent.Platform.Session do
           | {:status, map()}
           | {:log, :info | :warning | :error, String.t()}
           | :send_inventory
+          | :deliver
           | {:run_reading_test, map()}
           | {:cancel_test, String.t()}
           | :reregister
@@ -99,7 +101,9 @@ defmodule OpgewektAgent.Platform.Session do
      [
        {:status, %{connection: :connected, site_id: session.site_id}},
        {:log, :info, "Connected to the platform" <> linked(session)}
-     ] ++ renew_claim(session, now) ++ if(session.site_id, do: [:send_inventory], else: [])}
+     ] ++
+       renew_claim(session, now) ++
+       if(session.site_id, do: [:send_inventory, :deliver], else: [])}
   end
 
   defp linked(%__MODULE__{site_id: nil}), do: ", not linked to an installation yet"
@@ -151,7 +155,8 @@ defmodule OpgewektAgent.Platform.Session do
        {:store, :claim, nil},
        {:status, %{site_id: site_id, claim: nil}},
        {:log, :info, "Linked to installation #{site_id}"},
-       :send_inventory
+       :send_inventory,
+       :deliver
      ]}
   end
 

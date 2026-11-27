@@ -15,7 +15,8 @@ charger) to Opgewekt, which plans when to charge, discharge and consume.
 
 The panel also shows whether the box is connected to Opgewekt and to Home
 Assistant, which configuration and plan it has, the readings of the mapped
-devices, and any problem (for example a wrong secret).
+devices, how many readings wait to be sent, and any problem (for example
+a wrong secret).
 
 ## What is sent to Opgewekt
 
@@ -23,7 +24,13 @@ devices, and any problem (for example a wrong secret).
   current and voltage, and the `number`, `select` and `switch` entities,
   with their unit, integration and device name. Lights, cameras, people,
   phones and other entities are not sent.
-- Once Opgewekt has mapped devices: their readings (from version 0.4).
+- Once Opgewekt has mapped and activated devices, their readings: power
+  every 10 seconds, battery level and energy counters every minute, sent
+  once a minute. When the box can't reach Opgewekt, readings are kept on
+  the box for up to 24 hours and sent when the connection is back.
+- Events for the installation's activity log: the add-on starting, Home
+  Assistant being unreachable for over a minute, and a mapped entity
+  without a value for over a minute (and when each is back).
 
 
 Opgewekt then maps the devices and tests them remotely. Don't change the

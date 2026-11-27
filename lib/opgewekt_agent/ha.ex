@@ -44,6 +44,18 @@ defmodule OpgewektAgent.HA do
     ArgumentError -> nil
   end
 
+  @doc """
+  Whether Home Assistant is connected and its states are current: false
+  before the first full set of states arrived and while reconnecting (the
+  states kept meanwhile are stale).
+  """
+  @spec available?() :: boolean()
+  def available?, do: :persistent_term.get({__MODULE__, :available}, false)
+
+  defp set_available(value) do
+    if available?() != value, do: :persistent_term.put({__MODULE__, :available}, value)
+  end
+
   @doc "The inventory (`%{hash:, entities:}`), or nil before the first states arrived."
   @spec inventory() :: map() | nil
   def inventory do
@@ -154,6 +166,7 @@ defmodule OpgewektAgent.HA do
     if state.conn, do: Mint.HTTP.close(state.conn)
     delay = Enum.at(@backoff_ms, state.attempt, List.last(@backoff_ms))
     Process.send_after(self(), :connect, delay)
+    set_available(false)
     Status.update(%{home_assistant: :disconnected})
     %{state | conn: nil, websocket: nil, attempt: state.attempt + 1}
   end
@@ -240,6 +253,7 @@ defmodule OpgewektAgent.HA do
     :ets.delete_all_objects(@table)
     :ets.insert(@table, Enum.map(states, &{&1["entity_id"], compact(&1)}))
     first? = not state.synced?
+    set_available(true)
     state = %{state | synced?: true} |> refresh_inventory()
     if first?, do: notify(:ha_ready)
     state
