@@ -63,14 +63,17 @@ defmodule OpgewektAgent.Platform.SessionTest do
     assert session.site_id == "s1"
     assert [{:claim, nil}] = stores(actions)
     assert :send_inventory in actions
+    assert :deliver in actions
   end
 
   test "a claimed box sends its inventory on join and on request", %{session: session} do
     {_session, actions} = Session.joined(session, %{"site_id" => "s1"}, @now)
     assert :send_inventory in actions
+    assert :deliver in actions
 
     {_session, actions} = Session.joined(session, %{"site_id" => nil}, @now)
     refute :send_inventory in actions
+    refute :deliver in actions
 
     {_session, actions} = Session.handle(session, "inventory_request", %{})
     assert :send_inventory in actions

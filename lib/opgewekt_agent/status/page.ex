@@ -121,6 +121,7 @@ defmodule OpgewektAgent.Status.Page do
           <dt>Installation</dt><dd>#{if status.site_id, do: "linked", else: "not linked yet"}</dd>
           <dt>Configuration</dt><dd>#{version(status.config_version)}</dd>
           <dt>Plan</dt><dd>#{version(status.plan_version)}#{until(status.plan_expires_at)}</dd>
+          <dt>Telemetry</dt><dd>#{telemetry(status)}</dd>
           <dt>Control</dt><dd>#{escape(status.control)}</dd>
           <dt>Box</dt><dd>#{escape(status.hardware_id || "–")}</dd>
           <dt>Agent</dt><dd>#{escape(OpgewektAgent.version())}</dd>
@@ -188,6 +189,17 @@ defmodule OpgewektAgent.Status.Page do
   defp unit("soc"), do: "%"
   defp unit("current" <> _), do: "A"
   defp unit(_role), do: ""
+
+  defp telemetry(status) do
+    waiting = status[:telemetry_waiting] || 0
+
+    sent =
+      if at = status[:telemetry_sent_at],
+        do: "last sent #{Calendar.strftime(at, "%H:%M:%S")} UTC",
+        else: "nothing sent yet"
+
+    "#{waiting} #{if waiting == 1, do: "sample", else: "samples"} waiting · #{sent}"
+  end
 
   defp version(nil), do: "–"
   defp version(version), do: "v#{version}"

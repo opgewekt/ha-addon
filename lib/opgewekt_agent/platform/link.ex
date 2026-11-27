@@ -4,6 +4,13 @@ defmodule OpgewektAgent.Platform.Link do
   yet, then keeps a Phoenix Channels connection (Slipstream) open, sends
   heartbeats and carries out what `OpgewektAgent.Platform.Session` decides.
 
+  It also delivers what the box buffers: telemetry batches
+  (`OpgewektAgent.Telemetry`) and events (`OpgewektAgent.Events`), one
+  message per channel at a time. Without a reply within 30 s, or after a
+  reconnect, the same batch is sent again; the platform stores it once.
+  After a delivery it sends the next one 5 s later while more is waiting,
+  so a long outage catches up in full batches.
+
   Registration failures are retried: a wrong secret or a box that must be
   released first every 15 minutes, an unreachable platform with growing
   delays. A dropped connection is reconnected with backoff (1 s up to a
@@ -18,16 +25,19 @@ defmodule OpgewektAgent.Platform.Link do
   require Logger
 
   alias OpgewektAgent.{Identity, Status, Store}
-  alias OpgewektAgent.Platform.{Registration, Session}
+  alias OpgewektAgent.Platform.{Outbox, Registration, Session}
 
   @reconnect_after_msec [1_000, 2_000, 5_000, 10_000, 30_000, 60_000]
   @retry_registration_ms 15 * 60 * 1_000
   @retry_unavailable_ms [30_000, 60_000, 120_000, 300_000]
   @retry_join_ms 10 * 60 * 1_000
+  @reply_timeout_ms 30_000
+  @next_after_ms %{"telemetry" => 5_000, "events" => 1_000}
 
   @doc """
   Options: `:options` (`OpgewektAgent.Options`), and for tests `:store`,
   `:status`, `:registration` (a module with `register/3`), `:serial_files`,
+  `:telemetry` and `:events` (their servers, nil for none), `:reply_timeout_ms`,
   `:test_mode` (Slipstream's test mode, see `Slipstream.SocketTest`) and
   `:name`.
   """
@@ -52,7 +62,12 @@ defmodule OpgewektAgent.Platform.Link do
         heartbeat_interval: 30,
         unavailable_attempts: 0,
         reregistering?: false,
-        tests: %{}
+        tests: %{},
+        telemetry: Keyword.get(opts, :telemetry, OpgewektAgent.Telemetry),
+        events: Keyword.get(opts, :events, OpgewektAgent.Events),
+        # channel => %{ref, id, timer} while a message waits for its reply
+        outbox: %{},
+        reply_timeout_ms: Keyword.get(opts, :reply_timeout_ms, @reply_timeout_ms)
       )
 
     {:ok, socket, {:continue, :start}}
@@ -232,11 +247,18 @@ defmodule OpgewektAgent.Platform.Link do
     {event, pending} = Map.pop(socket.assigns.pending, ref)
     socket = assign(socket, :pending, pending)
 
+    case event do
+      {:outbox, channel} -> {:ok, delivered(socket, channel, ref, reply)}
+      _ -> {:ok, session_reply(socket, event, reply)}
+    end
+  end
+
+  defp session_reply(socket, event, reply) do
     if event do
       {session, actions} = Session.reply(socket.assigns.session, event, reply)
-      {:ok, perform(assign(socket, :session, session), actions)}
+      perform(assign(socket, :session, session), actions)
     else
-      {:ok, socket}
+      socket
     end
   end
 
@@ -257,10 +279,11 @@ defmodule OpgewektAgent.Platform.Link do
     Logger.error(problem)
     status(socket, %{connection: :disconnected, problem: problem})
     Process.send_after(self(), :rejoin, @retry_join_ms)
-    {:ok, cancel_heartbeat(socket)}
+    {:ok, socket |> cancel_heartbeat() |> reset_outbox()}
   end
 
   def handle_topic_close(topic, _reason, socket) do
+    socket = reset_outbox(socket)
     {:ok, rejoin(socket, topic, Session.join_params(socket.assigns.session))}
   end
 
@@ -277,7 +300,7 @@ defmodule OpgewektAgent.Platform.Link do
   def handle_disconnect(reason, socket) do
     Logger.info("Disconnected from the platform (#{inspect(reason)}); reconnecting")
     status(socket, %{connection: :disconnected})
-    socket = cancel_heartbeat(socket)
+    socket = socket |> cancel_heartbeat() |> reset_outbox()
 
     case reconnect(socket) do
       {:ok, socket} -> {:ok, socket}
@@ -302,6 +325,23 @@ defmodule OpgewektAgent.Platform.Link do
   end
 
   def handle_info(:register, socket), do: {:noreply, register(socket)}
+
+  # Telemetry sealed a minute, or an event was recorded
+  def handle_info({:outbox_ready, channel}, socket), do: {:noreply, deliver(socket, channel)}
+  def handle_info({:deliver, channel}, socket), do: {:noreply, deliver(socket, channel)}
+
+  # No reply in time: send the same again
+  def handle_info({:outbox_timeout, channel, ref}, socket) do
+    case socket.assigns.outbox do
+      %{^channel => %{ref: ^ref}} ->
+        Logger.info("No reply to #{channel}; sending it again")
+        socket = assign(socket, :outbox, Map.delete(socket.assigns.outbox, channel))
+        {:noreply, deliver(socket, channel)}
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
 
   # One sample of a running reading test; the last one finishes it
   def handle_info({:sample_test, test_id}, socket) do
@@ -412,7 +452,111 @@ defmodule OpgewektAgent.Platform.Link do
   defp perform_one({:cancel_test, test_id}, socket),
     do: assign(socket, :tests, Map.delete(socket.assigns.tests, test_id))
 
+  defp perform_one(:deliver, socket), do: Enum.reduce(Outbox.channels(), socket, &deliver(&2, &1))
+
   defp perform_one(:reregister, socket), do: reregister(socket)
+
+  ## Telemetry and events
+
+  defp deliver(socket, channel) do
+    with %Session{site_id: site_id} = session when is_binary(site_id) <- socket.assigns.session,
+         false <- Map.has_key?(socket.assigns.outbox, channel),
+         true <- joined?(socket, Session.topic(session)),
+         {:ok, item} <- checkout(socket, channel),
+         {:ok, ref} <-
+           push(socket, Session.topic(session), channel, Outbox.payload(channel, item)) do
+      timer =
+        Process.send_after(
+          self(),
+          {:outbox_timeout, channel, ref},
+          socket.assigns.reply_timeout_ms
+        )
+
+      entry = %{ref: ref, id: Outbox.id(channel, item), timer: timer}
+
+      assign(socket,
+        pending: Map.put(socket.assigns.pending, ref, {:outbox, channel}),
+        outbox: Map.put(socket.assigns.outbox, channel, entry)
+      )
+    else
+      _ -> socket
+    end
+  end
+
+  defp checkout(socket, "telemetry"),
+    do: call(socket.assigns.telemetry, &OpgewektAgent.Telemetry.checkout/1)
+
+  defp checkout(socket, "events") do
+    case call(socket.assigns.events, &OpgewektAgent.Events.checkout/1) do
+      {:ok, []} -> :empty
+      other -> other
+    end
+  end
+
+  defp ack(socket, "telemetry", id),
+    do: call(socket.assigns.telemetry, &OpgewektAgent.Telemetry.ack(&1, id))
+
+  defp ack(socket, "events", ids),
+    do: call(socket.assigns.events, &OpgewektAgent.Events.ack(&1, ids))
+
+  # The servers may be absent (tests) or restarting
+  defp call(nil, _fun), do: :empty
+
+  defp call(server, fun) do
+    if GenServer.whereis(server) do
+      case fun.(server) do
+        {:ok, _} = ok -> ok
+        :empty -> :empty
+        other -> {:ok, other}
+      end
+    else
+      :empty
+    end
+  catch
+    :exit, _ -> :empty
+  end
+
+  defp delivered(socket, channel, ref, reply) do
+    case socket.assigns.outbox do
+      %{^channel => %{ref: ^ref, id: id, timer: timer}} ->
+        Process.cancel_timer(timer)
+        socket = assign(socket, :outbox, Map.delete(socket.assigns.outbox, channel))
+        if line = Outbox.rejections(channel, reply), do: Logger.warning(line)
+
+        case Outbox.outcome(channel, reply) do
+          :delivered ->
+            more_after(socket, channel, ack(socket, channel, id))
+
+          {:retry_in, ms} ->
+            Logger.info("#{channel}: rate limited, sending again in #{div(ms, 1_000)} s")
+            Process.send_after(self(), {:deliver, channel}, ms)
+            socket
+
+          :hold ->
+            socket
+
+          {:dropped, reason} ->
+            Logger.warning("The platform refused #{channel} (#{reason}); dropping it")
+            more_after(socket, channel, ack(socket, channel, id))
+        end
+
+      _ ->
+        socket
+    end
+  end
+
+  defp more_after(socket, channel, {:ok, true}) do
+    Process.send_after(self(), {:deliver, channel}, @next_after_ms[channel])
+    socket
+  end
+
+  defp more_after(socket, _channel, _more), do: socket
+
+  # Replies to what was sent before a disconnect never come
+  defp reset_outbox(socket) do
+    for {_channel, %{timer: timer}} <- socket.assigns.outbox, do: Process.cancel_timer(timer)
+    assign(socket, :outbox, %{})
+  end
 
   # Released: everything the box knew about its installation goes; the
   # hardware id stays, so the platform recognises the box
@@ -421,6 +565,10 @@ defmodule OpgewektAgent.Platform.Link do
   defp reregister(socket) do
     store = socket.assigns.store
     for key <- [:credentials, :claim, :config, :plan], do: :ok = Store.put(store, key, nil)
+
+    # Samples and events of the old installation don't belong to a new one
+    call(socket.assigns.telemetry, &OpgewektAgent.Telemetry.clear/1)
+    call(socket.assigns.events, &OpgewektAgent.Events.clear/1)
 
     status(socket, %{
       connection: :registering,
@@ -432,7 +580,9 @@ defmodule OpgewektAgent.Platform.Link do
       plan_expires_at: nil
     })
 
-    socket = socket |> cancel_heartbeat() |> assign(reregistering?: true, pending: %{})
+    socket =
+      socket |> cancel_heartbeat() |> reset_outbox() |> assign(reregistering?: true, pending: %{})
+
     socket = if connected?(socket), do: disconnect(socket), else: socket
     Process.send_after(self(), :register, 1_000)
     socket
