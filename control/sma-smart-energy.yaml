@@ -13,7 +13,8 @@
 #   - Modbus TCP server switched on in the inverter (port 502).
 #   - "Forecast-based charging" switched off in the SMA portal.
 #   - Nothing else controlling the battery (automations, Node-RED, ...).
-#   - Check host, unit id (slave) and the powers marked CHECK below.
+#   - Check host, unit id (slave) and the powers below for your inverter
+#     and battery (set here for the trial house: STP 8.0 SE, BYD, 8 kW).
 #
 # Install: put this file in /config/packages/ (with
 #   homeassistant:
@@ -30,7 +31,7 @@
 modbus:
   - name: opgewekt_sma
     type: tcp
-    host: 192.168.1.148 # CHECK: the inverter's address
+    host: 192.168.1.148 # the inverter's address
     port: 502
 
 script:
@@ -52,7 +53,7 @@ script:
       discharge_max_w:
         description: "CmpBMS.BatDschMaxW, maximum discharge power (W)"
     variables:
-      slave: 3 # CHECK: the inverter's Modbus unit id
+      slave: 3 # the inverter's Modbus unit id
     sequence:
       - action: modbus.write_register
         data:
@@ -101,9 +102,9 @@ script:
         data:
           op_mode: 2424
           charge_min_w: 0
-          charge_max_w: &max_charge_w 5000 # CHECK: the battery's maximum charge power (W)
+          charge_max_w: &max_charge_w 8000 # maximum charge power (W)
           discharge_min_w: 0
-          discharge_max_w: &max_discharge_w 5000 # CHECK: maximum discharge power (W)
+          discharge_max_w: &max_discharge_w 8000 # maximum discharge power (W)
 
   # No discharging; charging from solar stays allowed
   opgewekt_battery_hold_discharge:
@@ -128,7 +129,7 @@ script:
       - action: script.opgewekt_sma_battery_write
         data:
           op_mode: 2289
-          charge_min_w: &grid_charge_w 2500 # CHECK: grid charging power (W)
+          charge_min_w: &grid_charge_w 2500 # grid charging power (W)
           charge_max_w: *grid_charge_w
           discharge_min_w: 0
           discharge_max_w: 0
