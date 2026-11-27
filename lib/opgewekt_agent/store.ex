@@ -15,7 +15,7 @@ defmodule OpgewektAgent.Store do
 
   require Logger
 
-  @keys [:credentials, :config, :plan, :events, :tests]
+  @keys [:identity, :credentials, :claim, :config, :plan, :events, :tests]
 
   @doc "The keys the store knows."
   def keys, do: @keys

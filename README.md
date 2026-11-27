@@ -35,6 +35,31 @@ docker build --platform linux/arm64 -t opgewekt-addon .
 State lives in `/data` on the Pi (`OPGEWEKT_DATA_DIR` overrides it), with
 the add-on options in `/data/options.json`.
 
+### Against a local platform
+
+Start the platform (`~/Projects/opgewekt/app`, `mix phx.server` on port
+4013, seeds run), then point the agent at it with the seeded development
+secret:
+
+```sh
+mkdir -p tmp/data
+echo '{"provisioning_secret":"opw_dev-elektro-demo","platform_url":"http://localhost:4013"}' > tmp/data/options.json
+mix run --no-halt
+open http://localhost:8099        # the status page with the claim code
+```
+
+## Structure
+
+| Module | Does |
+|--------|------|
+| `OpgewektAgent.Store` | Persistent state in `/data/state`, atomic writes |
+| `OpgewektAgent.Options` | The add-on options |
+| `OpgewektAgent.Identity` | The hardware id (Pi serial number, else random; stored) |
+| `OpgewektAgent.Platform.Registration` | `POST /api/boxes/register` with the provisioning secret |
+| `OpgewektAgent.Platform.Session` | The box protocol, pure (what to send, store, show) |
+| `OpgewektAgent.Platform.Link` | The Phoenix Channels connection (Slipstream), heartbeats, retries |
+| `OpgewektAgent.Status`, `.Status.Page` | The status page through Home Assistant ingress (port 8099) |
+
 ## Releasing
 
 Development happens on jorge (`origin`); releases are public on GitHub.

@@ -4,23 +4,39 @@ defmodule OpgewektAgent.Application do
 
   require Logger
 
+  alias OpgewektAgent.{Options, Status, Store}
+
   @impl true
   def start(_type, _args) do
     Logger.info("Opgewekt agent #{OpgewektAgent.version()} starting")
 
-    case OpgewektAgent.Options.load() do
-      {:ok, options} ->
-        unless OpgewektAgent.Options.configured?(options),
-          do: Logger.warning("No provisioning secret set; enter it in the add-on configuration")
-
-      {:error, message} ->
-        Logger.error("Invalid add-on options: #{message}")
-    end
-
-    children = [
-      OpgewektAgent.Store
-    ]
+    children =
+      [Status, Store] ++
+        status_page() ++
+        platform_link()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: OpgewektAgent.Supervisor)
+  end
+
+  defp status_page do
+    if Application.get_env(:opgewekt_agent, :status_page, true),
+      do: [OpgewektAgent.Status.Page],
+      else: []
+  end
+
+  # Invalid options: the add-on keeps running, so the status page can say why
+  defp platform_link do
+    if Application.get_env(:opgewekt_agent, :platform_link, true) do
+      case Options.load() do
+        {:ok, options} ->
+          [{OpgewektAgent.Platform.Link, options: options}]
+
+        {:error, message} ->
+          Logger.error("Invalid add-on options: #{message}")
+          [{Task, fn -> Status.update(%{connection: :not_configured, problem: message}) end}]
+      end
+    else
+      []
+    end
   end
 end

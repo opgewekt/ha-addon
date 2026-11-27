@@ -8,8 +8,13 @@ charger) to Opgewekt, which plans when to charge, discharge and consume.
 1. Make sure every device is set up in Home Assistant and reports values.
 2. Enter your company's **provisioning secret** from the Opgewekt portal in
    the add-on's configuration, and start the add-on.
-3. The add-on shows a **claim code**. Enter it on the installation's page
-   in the Opgewekt portal to link this box.
+3. Open the **Opgewekt** panel in Home Assistant's sidebar (or "Open web
+   UI" on the add-on page). It shows a **claim code**. Enter it on the
+   installation's page in the Opgewekt portal to link this box. The code
+   renews itself before it expires.
+
+The panel also shows whether the box is connected, which configuration and
+plan it has, and any problem (for example a wrong secret).
 
 Opgewekt then maps the devices and tests them remotely. Don't change the
 devices' integrations in Home Assistant without telling Opgewekt.
