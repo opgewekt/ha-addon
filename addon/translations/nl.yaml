@@ -7,3 +7,7 @@ configuration:
   platform_url:
     name: Platform-URL
     description: Laat dit staan, tenzij Opgewekt vraagt om het te wijzigen.
+  control:
+    name: Aansturing
+    description: >-
+      off: alleen lezen, niets schrijven (standaard). dry_run: beslissen, maar enkel loggen wat geschreven zou worden. on: de toestellen aansturen en de tests uitvoeren die schrijven. Zet enkel op on tijdens de indienstname, op aanwijzing van Opgewekt.

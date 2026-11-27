@@ -18,13 +18,17 @@ defmodule OpgewektAgent.Platform.Session do
       `interval_ms` for the next `duration_ms`
     * `{:run_reading_test, run}` - run a read-only commissioning test
       (`OpgewektAgent.Commissioning`) and report it with `test_finished/2`
+    * `{:run_mode_test, run}` - run `battery_modes`
+      (`OpgewektAgent.Commissioning.BatteryModes`), only with `control` on
     * `{:cancel_test, test_id}` - stop a running test
     * `:reregister` - the box was released: forget the token, register again
 
   Until the control loop exists (M19) the box doesn't steer anything: it
   reports `edge_mode` `unknown`, acknowledges configs and plans once they
-  are stored, runs the read-only commissioning tests and refuses the others
-  with reason `control_off`.
+  are stored and runs the read-only commissioning tests. Tests that write
+  fail with reason `control_off` unless the `control` option is `on`; then
+  the box runs `battery_modes` and answers the types it can't run yet with
+  `not_supported`.
   """
 
   defstruct [
@@ -35,6 +39,7 @@ defmodule OpgewektAgent.Platform.Session do
     :config_version,
     :plan_version,
     ha_version: nil,
+    control: "off",
     running_tests: MapSet.new(),
     finished_tests: %{}
   ]
@@ -49,10 +54,14 @@ defmodule OpgewektAgent.Platform.Session do
           | :deliver
           | {:live, pos_integer(), pos_integer()}
           | {:run_reading_test, map()}
+          | {:run_mode_test, map()}
           | {:cancel_test, String.t()}
           | :reregister
 
   @protocol 1
+
+  # Tests that write, and that this box can run
+  @writing_tests ~w(battery_modes)
 
   # Renew the claim code when it expires within this many seconds
   @claim_renew_margin 3_600
@@ -67,7 +76,8 @@ defmodule OpgewektAgent.Platform.Session do
       claim: stored[:claim],
       config_version: get_in(stored, [:config, "version"]),
       plan_version: get_in(stored, [:plan, "version"]),
-      finished_tests: stored[:tests] || %{}
+      finished_tests: stored[:tests] || %{},
+      control: stored[:control] || "off"
     }
   end
 
@@ -210,18 +220,19 @@ defmodule OpgewektAgent.Platform.Session do
            {:run_reading_test, run}
          ]}
 
-      true ->
-        result = %{
-          "test_id" => test_id,
-          "status" => "failed",
-          "result" => %{"reason" => "control_off"}
-        }
+      session.control != "on" ->
+        refuse(session, run, %{"reason" => "control_off", "control" => session.control})
 
-        {session,
+      run["test_type"] in @writing_tests ->
+        {%{session | running_tests: MapSet.put(session.running_tests, test_id)},
          [
-           {:log, :warning, "Refusing commissioning test #{run["test_type"]}: control is off"},
-           {:push, "commissioning_result", result}
+           {:log, :info, "Running commissioning test #{run["test_type"]}"},
+           {:push, "commissioning_started", %{"test_id" => test_id}},
+           {:run_mode_test, run}
          ]}
+
+      true ->
+        refuse(session, run, %{"reason" => "not_supported"})
     end
   end
 
@@ -245,6 +256,15 @@ defmodule OpgewektAgent.Platform.Session do
 
   def handle(session, event, _payload),
     do: {session, [{:log, :warning, "Ignoring unknown message #{event}"}]}
+
+  defp refuse(session, %{"test_id" => test_id} = run, result) do
+    {session,
+     [
+       {:log, :warning, "Refusing commissioning test #{run["test_type"]}: #{result["reason"]}"},
+       {:push, "commissioning_result",
+        %{"test_id" => test_id, "status" => "failed", "result" => result}}
+     ]}
+  end
 
   defp clamp(value, min, max, _default) when is_integer(value), do: value |> max(min) |> min(max)
   defp clamp(_value, _min, _max, default), do: default

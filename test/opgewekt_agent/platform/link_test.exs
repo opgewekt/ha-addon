@@ -161,6 +161,152 @@ defmodule OpgewektAgent.Platform.LinkTest do
     refute_push("box:box-1", "live", _, 1_500)
   end
 
+  describe "battery modes" do
+    setup %{store: store, status: status} do
+      task_sup = start_supervised!(Task.Supervisor)
+      {:ok, options} = Options.parse(%{"provisioning_secret" => "opw_secret", "control" => "on"})
+      test_pid = self()
+
+      # The battery follows every mode at once; the test hears every script
+      {:ok, battery} = Agent.start_link(fn -> "normal" end)
+
+      activate = fn "script.opgewekt_battery_" <> mode = entity ->
+        send(test_pid, {:activated, entity})
+        Agent.update(battery, fn _ -> mode end)
+      end
+
+      powers = %{"normal" => "800", "charge" => "0", "hold_discharge" => "0"}
+
+      state_fun = fn
+        "sensor.charge" ->
+          %{"state" => if(Agent.get(battery, & &1) == "charge", do: "2500", else: "0")}
+
+        "sensor.discharge" ->
+          %{"state" => powers[Agent.get(battery, & &1)]}
+
+        "sensor.soc" ->
+          %{"state" => "60"}
+      end
+
+      start = fn extra ->
+        start_supervised!(
+          {Link,
+           extra ++
+             [
+               options: options,
+               store: store,
+               status: status,
+               registration: FakeRegistration,
+               serial_files: [],
+               test_mode: true,
+               telemetry: nil,
+               events: nil,
+               name: nil,
+               task_supervisor: task_sup,
+               activate: activate,
+               state_fun: state_fun,
+               available_fun: fn -> true end,
+               mode_test: [step_ms: 60, settle_ms: 20, sample_ms: 10, keepalive_ms: 30]
+             ]},
+          id: make_ref()
+        )
+      end
+
+      run = %{
+        "test_id" => "t1",
+        "test_type" => "battery_modes",
+        "asset" => %{
+          "kind" => "battery",
+          "entities" => %{
+            "power_charge" => %{"entity_id" => "sensor.charge", "direction" => "read"},
+            "power_discharge" => %{"entity_id" => "sensor.discharge", "direction" => "read"},
+            "soc" => %{"entity_id" => "sensor.soc", "direction" => "read"},
+            "mode_normal" => %{
+              "entity_id" => "script.opgewekt_battery_normal",
+              "direction" => "write"
+            },
+            "mode_charge" => %{
+              "entity_id" => "script.opgewekt_battery_charge",
+              "direction" => "write"
+            },
+            "mode_hold_discharge" => %{
+              "entity_id" => "script.opgewekt_battery_hold_discharge",
+              "direction" => "write"
+            }
+          }
+        }
+      }
+
+      %{start: start, run: run}
+    end
+
+    test "runs the test with control on and reports it", %{start: start, run: run, store: store} do
+      client = start.([])
+      accept_connect(client)
+      assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+      push(client, "box:box-1", "commissioning_run", run)
+      assert_push("box:box-1", "commissioning_started", %{"test_id" => "t1"})
+
+      assert_push(
+        "box:box-1",
+        "commissioning_result",
+        %{
+          "test_id" => "t1",
+          "status" => "passed",
+          "result" => %{"charge" => "ok", "hold_discharge" => "ok"}
+        },
+        _ref,
+        2_000
+      )
+
+      assert_received {:activated, "script.opgewekt_battery_charge"}
+      _ = :sys.get_state(client)
+      assert Store.get(store, :restore) == nil
+    end
+
+    test "a cancelled test puts the battery back in normal", %{
+      start: start,
+      run: run,
+      store: store
+    } do
+      client =
+        start.(
+          mode_test: [
+            step_ms: 60_000,
+            settle_ms: 20,
+            sample_ms: 10,
+            keepalive_ms: 30_000,
+            sleep: &Process.sleep/1
+          ]
+        )
+
+      accept_connect(client)
+      assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+      push(client, "box:box-1", "commissioning_run", run)
+      assert_push("box:box-1", "commissioning_started", _)
+      assert_receive {:activated, "script.opgewekt_battery_normal"}
+      assert %{"entity_id" => "script.opgewekt_battery_normal"} = Store.get(store, :restore)
+
+      push(client, "box:box-1", "commissioning_cancelled", %{"test_id" => "t1"})
+      _ = :sys.get_state(client)
+      assert_receive {:activated, "script.opgewekt_battery_normal"}
+      assert Store.get(store, :restore) == nil
+    end
+
+    test "after a restart mid-test, the battery goes back to normal", %{
+      start: start,
+      store: store
+    } do
+      :ok = Store.put(store, :restore, %{"entity_id" => "script.opgewekt_battery_normal"})
+      client = start.([])
+      assert_receive {:activated, "script.opgewekt_battery_normal"}
+      _ = :sys.get_state(client)
+      assert Store.get(store, :restore) == nil
+    end
+  end
+
   describe "telemetry and events" do
     setup %{store: store, dir: dir} do
       :ok =

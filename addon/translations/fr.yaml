@@ -7,3 +7,7 @@ configuration:
   platform_url:
     name: URL de la plateforme
     description: Ne la modifiez que si Opgewekt vous le demande.
+  control:
+    name: Pilotage
+    description: >-
+      off : lire seulement, ne rien écrire (par défaut). dry_run : décider, mais seulement journaliser ce qui serait écrit. on : piloter les appareils et exécuter les tests qui écrivent. Passez à on uniquement pendant la mise en service, sur instruction d'Opgewekt.

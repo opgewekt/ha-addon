@@ -36,5 +36,21 @@ a wrong secret).
   without a value for over a minute (and when each is back).
 
 
+## Control
+
+The **Control** option decides whether the add-on may change anything:
+
+- `off` (default): it only reads. Tests that change a device are refused.
+- `dry_run`: it decides, but only logs what it would change.
+- `on`: it controls the devices and runs the tests that change them, for
+  example switching the battery between its modes for a few minutes and
+  back. Switch to `on` only during commissioning, on Opgewekt's
+  instruction.
+
+A battery is controlled through a few Home Assistant scripts
+(`script.opgewekt_battery_*`) that Opgewekt provides for your inverter.
+After a test, a cancelled test or a restart, the add-on always puts the
+battery back in its normal mode, where the inverter decides itself.
+
 Opgewekt then maps the devices and tests them remotely. Don't change the
 devices' integrations in Home Assistant without telling Opgewekt.

@@ -7,12 +7,21 @@ defmodule OpgewektAgent.Options do
       the box. Never logged: it is left out of `inspect/1`.
     * `platform_url` - the platform, default `https://app.opgewekt.ai`.
       Must be `https`, except for `localhost` during development.
+    * `control` - `off` (default: read only, tests that write are refused),
+      `dry_run` (decide, but only log what would be written) or `on`
+      (write, and run the tests that write). Brief section 13.3.
   """
 
   @derive {Inspect, except: [:provisioning_secret]}
-  defstruct [:provisioning_secret, platform_url: "https://app.opgewekt.ai"]
+  defstruct [:provisioning_secret, platform_url: "https://app.opgewekt.ai", control: "off"]
 
-  @type t :: %__MODULE__{provisioning_secret: String.t() | nil, platform_url: String.t()}
+  @type t :: %__MODULE__{
+          provisioning_secret: String.t() | nil,
+          platform_url: String.t(),
+          control: String.t()
+        }
+
+  @controls ~w(off dry_run on)
 
   @doc """
   Reads and validates the options from `dir`. A missing file gives the
@@ -47,10 +56,14 @@ defmodule OpgewektAgent.Options do
     secret = blank_to_nil(map["provisioning_secret"])
     url = blank_to_nil(map["platform_url"]) || %__MODULE__{}.platform_url
 
-    with {:ok, url} <- validate_url(url) do
-      {:ok, %__MODULE__{provisioning_secret: secret, platform_url: url}}
+    with {:ok, url} <- validate_url(url),
+         {:ok, control} <- validate_control(blank_to_nil(map["control"]) || "off") do
+      {:ok, %__MODULE__{provisioning_secret: secret, platform_url: url, control: control}}
     end
   end
+
+  defp validate_control(control) when control in @controls, do: {:ok, control}
+  defp validate_control(_control), do: {:error, "control must be off, dry_run or on"}
 
   @doc "Whether the installer entered a provisioning secret."
   def configured?(%__MODULE__{provisioning_secret: secret}), do: is_binary(secret)

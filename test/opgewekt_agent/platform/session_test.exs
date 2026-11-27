@@ -124,6 +124,25 @@ defmodule OpgewektAgent.Platform.SessionTest do
            ] = pushes(actions)
   end
 
+  test "with control on, runs battery_modes and refuses what it can't run yet", %{
+    session: session
+  } do
+    session = %{session | control: "on"}
+    run = %{"test_id" => "t3", "test_type" => "battery_modes", "asset" => %{}}
+    {session, actions} = Session.handle(session, "commissioning_run", run)
+    assert [{"commissioning_started", %{"test_id" => "t3"}}] = pushes(actions)
+    assert {:run_mode_test, ^run} = List.keyfind(actions, :run_mode_test, 0)
+
+    {_session, actions} =
+      Session.handle(session, "commissioning_run", %{
+        "test_id" => "t4",
+        "test_type" => "export_limit"
+      })
+
+    assert [{"commissioning_result", %{"result" => %{"reason" => "not_supported"}}}] =
+             pushes(actions)
+  end
+
   test "runs reading tests even with control off, and reports them again", %{session: session} do
     run = %{"test_id" => "t2", "test_type" => "grid_meter_reading", "asset" => %{}}
     {session, actions} = Session.handle(session, "commissioning_run", run)

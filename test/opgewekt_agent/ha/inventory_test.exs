@@ -17,6 +17,9 @@ defmodule OpgewektAgent.HA.InventoryTest do
       state("number.bauffcar_charge_current", %{"unit_of_measurement" => "A"}),
       state("switch.bauffcar_charge"),
       state("select.sma_mode"),
+      state("script.opgewekt_battery_normal"),
+      state("script.good_night"),
+      state("button.inverter_restart"),
       state("sensor.outside_temperature", %{
         "device_class" => "temperature",
         "unit_of_measurement" => "°C"
@@ -32,7 +35,9 @@ defmodule OpgewektAgent.HA.InventoryTest do
     %{entities: entities} = Inventory.build(states())
 
     assert Enum.map(entities, & &1["entity_id"]) == [
+             "button.inverter_restart",
              "number.bauffcar_charge_current",
+             "script.opgewekt_battery_normal",
              "select.sma_mode",
              "sensor.p1_meter_power",
              "sensor.sma_battery_soc_total",

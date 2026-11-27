@@ -64,6 +64,34 @@ defmodule OpgewektAgent.HA do
     :exit, _ -> nil
   end
 
+  @doc """
+  Calls a Home Assistant service and waits for its result (at most 30 s):
+  `:ok`, or `{:error, reason}` when Home Assistant isn't connected, the
+  service failed (`{:service, code, message}`) or no answer came.
+  """
+  @spec call_service(String.t(), String.t(), map(), map()) :: :ok | {:error, term()}
+  def call_service(domain, service, target \\ %{}, data \\ %{}) do
+    GenServer.call(__MODULE__, {:call_service, domain, service, target, data}, 35_000)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Runs a script or presses a button: a battery mode (brief 13.5). A script
+  is called as its own service, so the call waits until it has finished
+  and reports its errors.
+  """
+  @spec activate(String.t()) :: :ok | {:error, term()}
+  def activate("script." <> object_id), do: call_service("script", object_id)
+
+  def activate("button." <> _ = entity_id),
+    do: call_service("button", "press", %{"entity_id" => entity_id})
+
+  def activate("input_button." <> _ = entity_id),
+    do: call_service("input_button", "press", %{"entity_id" => entity_id})
+
+  def activate(entity_id), do: {:error, {:not_activatable, entity_id}}
+
   @doc "The Home Assistant version, or nil."
   def version do
     GenServer.call(__MODULE__, :version)
@@ -95,7 +123,9 @@ defmodule OpgewektAgent.HA do
       version: nil,
       entity_registry: %{},
       device_registry: %{},
-      inventory: nil
+      inventory: nil,
+      # Service calls waiting for their result: id => {from, timer}
+      calls: %{}
     }
 
     if config do
@@ -112,6 +142,33 @@ defmodule OpgewektAgent.HA do
   def handle_call(:inventory, _from, state), do: {:reply, state.inventory, state}
   def handle_call(:version, _from, state), do: {:reply, state.version, state}
 
+  def handle_call(
+        {:call_service, _domain, _service, _target, _data},
+        _from,
+        %{synced?: false} = state
+      ),
+      do: {:reply, {:error, :unavailable}, state}
+
+  def handle_call(
+        {:call_service, _domain, _service, _target, _data},
+        _from,
+        %{websocket: nil} = state
+      ),
+      do: {:reply, {:error, :unavailable}, state}
+
+  def handle_call({:call_service, domain, service, target, data}, from, state) do
+    id = state.next_id
+    timer = Process.send_after(self(), {:call_timeout, id}, 30_000)
+
+    command =
+      %{"type" => "call_service", "domain" => domain, "service" => service}
+      |> then(&if(target == %{}, do: &1, else: Map.put(&1, "target", target)))
+      |> then(&if(data == %{}, do: &1, else: Map.put(&1, "service_data", data)))
+
+    state = send_command(%{state | calls: Map.put(state.calls, id, {from, timer})}, command)
+    {:noreply, state}
+  end
+
   @impl true
   def handle_info(:connect, state) do
     case connect(state) do
@@ -121,6 +178,17 @@ defmodule OpgewektAgent.HA do
       {:error, reason} ->
         Logger.warning("Can't connect to Home Assistant: #{inspect(reason)}")
         {:noreply, retry(state)}
+    end
+  end
+
+  def handle_info({:call_timeout, id}, state) do
+    case Map.pop(state.calls, id) do
+      {{from, _timer}, calls} ->
+        GenServer.reply(from, {:error, :timeout})
+        {:noreply, %{state | calls: calls}}
+
+      {nil, _calls} ->
+        {:noreply, state}
     end
   end
 
@@ -167,8 +235,15 @@ defmodule OpgewektAgent.HA do
     delay = Enum.at(@backoff_ms, state.attempt, List.last(@backoff_ms))
     Process.send_after(self(), :connect, delay)
     set_available(false)
+
+    # Calls in flight get no answer on a new connection
+    for {_id, {from, timer}} <- state.calls do
+      Process.cancel_timer(timer)
+      GenServer.reply(from, {:error, :disconnected})
+    end
+
     Status.update(%{home_assistant: :disconnected})
-    %{state | conn: nil, websocket: nil, attempt: state.attempt + 1}
+    %{state | conn: nil, websocket: nil, attempt: state.attempt + 1, calls: %{}, synced?: false}
   end
 
   defp handle_response({:status, ref, status}, %{ref: ref} = state), do: %{state | status: status}
@@ -275,6 +350,23 @@ defmodule OpgewektAgent.HA do
        when id in [@entity_registry, @device_registry] do
     Logger.info("Home Assistant registry not available: #{error["message"]}")
     state
+  end
+
+  # The result of a service call
+  defp handle_message(%{"id" => id, "type" => "result"} = message, state)
+       when is_map_key(state.calls, id) do
+    {{from, timer}, calls} = Map.pop(state.calls, id)
+    Process.cancel_timer(timer)
+
+    reply =
+      case message do
+        %{"success" => true} -> :ok
+        %{"error" => %{"code" => code, "message" => text}} -> {:error, {:service, code, text}}
+        _ -> {:error, :failed}
+      end
+
+    GenServer.reply(from, reply)
+    %{state | calls: calls}
   end
 
   defp handle_message(%{"type" => "event", "event" => %{"data" => data}}, state) do

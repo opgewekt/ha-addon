@@ -1,0 +1,150 @@
+# Opgewekt control configuration: SMA Sunny Tripower Smart Energy (hybrid)
+#
+# Lets Opgewekt switch the home battery between its modes (brief section
+# 13.5). It adds a Modbus connection to the inverter and one script per
+# mode; Home Assistant's own SMA integration keeps providing the readings.
+#
+# Register sequences from evcc's sma-hybrid template
+# (github.com/evcc-io/evcc, templates/definition/meter/sma-hybrid.yaml,
+# MIT License, Copyright (c) evcc.io). Values are 32-bit, written as two
+# 16-bit registers, high word first (function code 0x10).
+#
+# Before installing:
+#   - Modbus TCP server switched on in the inverter (port 502).
+#   - "Forecast-based charging" switched off in the SMA portal.
+#   - Nothing else controlling the battery (automations, Node-RED, ...).
+#   - Check host, unit id (slave) and the powers below for your inverter
+#     and battery (set here for the trial house: STP 8.0 SE, BYD, 8 kW).
+#
+# Install: put this file in /config/packages/ (with
+#   homeassistant:
+#     packages: !include_dir_named packages
+# in configuration.yaml), check the configuration, restart Home Assistant.
+#
+# Then map the battery's roles in the Opgewekt portal:
+#   mode_normal         -> script.opgewekt_battery_normal
+#   mode_hold_discharge -> script.opgewekt_battery_hold_discharge
+#   mode_charge         -> script.opgewekt_battery_charge
+#   mode_hold_charge    -> script.opgewekt_battery_hold_charge
+# (this inverter has no discharge-to-grid mode).
+
+modbus:
+  - name: opgewekt_sma
+    type: tcp
+    host: 192.168.1.148 # the inverter's address
+    port: 502
+
+script:
+  # Writes the inverter's battery control registers. Used by the mode
+  # scripts below; not a mode itself.
+  opgewekt_sma_battery_write:
+    alias: "Opgewekt: SMA battery registers"
+    description: "Writes the SMA battery control registers (used by the Opgewekt battery modes)."
+    mode: queued
+    fields:
+      op_mode:
+        description: "CmpBMS.OpMod: 2424 = default (inverter decides), 2289 = charge battery"
+      charge_min_w:
+        description: "CmpBMS.BatChaMinW, minimum charge power (W)"
+      charge_max_w:
+        description: "CmpBMS.BatChaMaxW, maximum charge power (W)"
+      discharge_min_w:
+        description: "CmpBMS.BatDschMinW, minimum discharge power (W)"
+      discharge_max_w:
+        description: "CmpBMS.BatDschMaxW, maximum discharge power (W)"
+    variables:
+      slave: 3 # the inverter's Modbus unit id
+    sequence:
+      - action: modbus.write_register
+        data:
+          hub: opgewekt_sma
+          slave: "{{ slave }}"
+          address: 40236 # CmpBMS.OpMod, operating mode of the battery management
+          value: "{{ [(op_mode | int) // 65536, (op_mode | int) % 65536] }}"
+      - action: modbus.write_register
+        data:
+          hub: opgewekt_sma
+          slave: "{{ slave }}"
+          address: 40793 # CmpBMS.BatChaMinW
+          value: "{{ [(charge_min_w | int) // 65536, (charge_min_w | int) % 65536] }}"
+      - action: modbus.write_register
+        data:
+          hub: opgewekt_sma
+          slave: "{{ slave }}"
+          address: 40795 # CmpBMS.BatChaMaxW
+          value: "{{ [(charge_max_w | int) // 65536, (charge_max_w | int) % 65536] }}"
+      - action: modbus.write_register
+        data:
+          hub: opgewekt_sma
+          slave: "{{ slave }}"
+          address: 40797 # CmpBMS.BatDschMinW
+          value: "{{ [(discharge_min_w | int) // 65536, (discharge_min_w | int) % 65536] }}"
+      - action: modbus.write_register
+        data:
+          hub: opgewekt_sma
+          slave: "{{ slave }}"
+          address: 40799 # CmpBMS.BatDschMaxW
+          value: "{{ [(discharge_max_w | int) // 65536, (discharge_max_w | int) % 65536] }}"
+      - action: modbus.write_register
+        data:
+          hub: opgewekt_sma
+          slave: "{{ slave }}"
+          address: 40801 # CmpBMS.GridWSpt, grid exchange set-point
+          value: [0, 0]
+
+  # The inverter decides (self-consumption), within the battery's limits
+  opgewekt_battery_normal:
+    alias: "Opgewekt: battery normal"
+    description: "Gives the battery back to the inverter's own control."
+    mode: queued
+    sequence:
+      - action: script.opgewekt_sma_battery_write
+        data:
+          op_mode: 2424
+          charge_min_w: 0
+          charge_max_w: &max_charge_w 8000 # maximum charge power (W)
+          discharge_min_w: 0
+          discharge_max_w: &max_discharge_w 8000 # maximum discharge power (W)
+
+  # No discharging; charging from solar stays allowed
+  opgewekt_battery_hold_discharge:
+    alias: "Opgewekt: battery hold discharge"
+    description: "Stops discharging; charging from solar stays allowed."
+    mode: queued
+    sequence:
+      - action: script.opgewekt_sma_battery_write
+        data:
+          op_mode: 2424
+          charge_min_w: 0
+          charge_max_w: *max_charge_w
+          discharge_min_w: 0
+          discharge_max_w: 0
+
+  # Charges from the grid at a fixed power
+  opgewekt_battery_charge:
+    alias: "Opgewekt: battery charge from the grid"
+    description: "Charges the battery from the grid."
+    mode: queued
+    sequence:
+      - action: script.opgewekt_sma_battery_write
+        data:
+          op_mode: 2289
+          charge_min_w: &grid_charge_w 2500 # grid charging power (W)
+          charge_max_w: *grid_charge_w
+          discharge_min_w: 0
+          discharge_max_w: 0
+
+  # No charging (solar goes to the house and the grid); discharging stays
+  # allowed
+  opgewekt_battery_hold_charge:
+    alias: "Opgewekt: battery hold charge"
+    description: "Stops charging; discharging stays allowed."
+    mode: queued
+    sequence:
+      - action: script.opgewekt_sma_battery_write
+        data:
+          op_mode: 2424
+          charge_min_w: 0
+          charge_max_w: 0
+          discharge_min_w: 0
+          discharge_max_w: *max_discharge_w

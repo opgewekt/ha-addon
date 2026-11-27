@@ -11,7 +11,13 @@ defmodule OpgewektAgent.Application do
     Logger.info("Opgewekt agent #{OpgewektAgent.version()} starting")
 
     children =
-      [Status, Store, OpgewektAgent.Events, OpgewektAgent.HA] ++
+      [
+        Status,
+        Store,
+        {Task.Supervisor, name: OpgewektAgent.TaskSupervisor},
+        OpgewektAgent.Events,
+        OpgewektAgent.HA
+      ] ++
         telemetry() ++
         status_page() ++
         platform_link()

@@ -20,6 +20,21 @@ locally.
 | `.forgejo/` | CI on jorge: tests and the image build; the release workflow |
 | `repository.yaml` | Makes the GitHub repository a Home Assistant add-on repository |
 
+## Control configurations
+
+The add-on controls a battery through one Home Assistant script per mode
+(brief section 13.5 in the platform repository). `control/` holds a
+ready-made configuration per inverter family, to put in Home Assistant's
+`/config/packages/` next to the vendor's own (read-only) integration:
+
+| File | Inverter | Modes |
+|------|----------|-------|
+| `control/sma-smart-energy.yaml` | SMA Sunny Tripower Smart Energy (hybrid), Modbus TCP | normal, hold_discharge, charge, hold_charge |
+
+The scripts are named `script.opgewekt_*`; only scripts with that prefix
+are reported in the inventory. Writing tests (`battery_modes`) and, later,
+the control loop run only with the add-on option `control` set to `on`.
+
 ## Development
 
 Elixir and Erlang versions are pinned in `mise.toml` and must match the
