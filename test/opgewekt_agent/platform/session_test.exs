@@ -111,6 +111,26 @@ defmodule OpgewektAgent.Platform.SessionTest do
            ] = pushes(actions)
   end
 
+  test "runs reading tests even with control off, and reports them again", %{session: session} do
+    run = %{"test_id" => "t2", "test_type" => "grid_meter_reading", "asset" => %{}}
+    {session, actions} = Session.handle(session, "commissioning_run", run)
+
+    assert [{"commissioning_started", %{"test_id" => "t2"}}] = pushes(actions)
+    assert {:run_reading_test, ^run} = List.keyfind(actions, :run_reading_test, 0)
+
+    # Sent again while running: nothing new
+    assert {_, []} = Session.handle(session, "commissioning_run", run)
+
+    result = %{"test_id" => "t2", "status" => "passed", "result" => %{"samples" => 6}}
+    {session, actions} = Session.test_finished(session, result)
+    assert [{"commissioning_result", ^result}] = pushes(actions)
+    assert [{:tests, %{"t2" => ^result}}] = stores(actions)
+
+    # Sent again after a reconnect: the stored outcome
+    {_session, actions} = Session.handle(session, "commissioning_run", run)
+    assert [{"commissioning_result", ^result}] = pushes(actions)
+  end
+
   test "a release makes it register again", %{session: session} do
     assert {_session, actions} = Session.handle(session, "released", %{})
     assert :reregister in actions
