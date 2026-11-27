@@ -5,3 +5,6 @@ import Config
 config :opgewekt_agent, data_dir: Path.expand("../tmp/test_data", __DIR__)
 
 config :logger, level: :warning
+
+# Tests start the platform link and the status page themselves
+config :opgewekt_agent, platform_link: false, status_page: false

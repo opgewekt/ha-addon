@@ -5,7 +5,7 @@
 # Container Registry (published by .forgejo/workflows/release.yml), so the
 # Pi never builds anything.
 name: Opgewekt
-version: "0.1.0"
+version: "0.2.0"
 slug: opgewekt
 description: Connects this home's energy devices to Opgewekt.
 url: https://opgewekt.ai
@@ -17,6 +17,11 @@ startup: application
 boot: auto
 # Reads and controls devices through Home Assistant's API (Supervisor token)
 homeassistant_api: true
+# The status page (claim code, connection) as a panel in Home Assistant
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:lightning-bolt
+panel_title: Opgewekt
 options:
   platform_url: https://app.opgewekt.ai
 schema:

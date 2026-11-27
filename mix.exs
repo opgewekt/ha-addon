@@ -2,7 +2,7 @@ defmodule OpgewektAgent.MixProject do
   use Mix.Project
 
   # Must equal `version` in addon/config.yaml (checked by a test)
-  @version "0.1.0"
+  @version "0.2.0"
 
   def project do
     [
@@ -18,13 +18,16 @@ defmodule OpgewektAgent.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      extra_applications: [:logger, :inets, :ssl, :public_key],
       mod: {OpgewektAgent.Application, []}
     ]
   end
 
   defp deps do
-    []
+    [
+      # Phoenix Channels client for the platform link (phase 2 decision 1)
+      {:slipstream, "~> 1.3"}
+    ]
   end
 
   defp aliases do

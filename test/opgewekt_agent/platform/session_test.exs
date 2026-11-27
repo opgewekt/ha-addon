@@ -1,0 +1,110 @@
+defmodule OpgewektAgent.Platform.SessionTest do
+  use ExUnit.Case, async: true
+
+  alias OpgewektAgent.Platform.Session
+
+  @now ~U[2026-11-27 12:00:00Z]
+
+  setup do
+    %{session: Session.new(%{"box_id" => "b1", "hardware_id" => "pi-abc123"})}
+  end
+
+  defp pushes(actions), do: for({:push, event, payload} <- actions, do: {event, payload})
+  defp stores(actions), do: for({:store, key, value} <- actions, do: {key, value})
+
+  test "joins with who it is and what it runs" do
+    session =
+      Session.new(%{"box_id" => "b1", "hardware_id" => "pi-abc123"}, %{
+        config: %{"version" => 4, "payload" => %{}},
+        plan: %{"version" => 12}
+      })
+
+    assert Session.topic(session) == "box:b1"
+
+    assert %{
+             "protocol" => 1,
+             "hardware_id" => "pi-abc123",
+             "edge_mode" => "unknown",
+             "applied_config_version" => 4,
+             "applied_plan_version" => 12,
+             "agent_version" => _
+           } = Session.join_params(session)
+  end
+
+  test "an unclaimed box renews a missing or expiring claim code", %{session: session} do
+    {_session, actions} = Session.joined(session, %{"site_id" => nil}, @now)
+    assert [{"claim_code_renew", %{}}] = pushes(actions)
+
+    fresh = %{session | claim: %{"code" => "ABCD-EFGH", "expires_at" => "2026-11-29T12:00:00Z"}}
+    {_session, actions} = Session.joined(fresh, %{"site_id" => nil}, @now)
+    assert pushes(actions) == []
+
+    expiring = %{
+      session
+      | claim: %{"code" => "ABCD-EFGH", "expires_at" => "2026-11-27T12:30:00Z"}
+    }
+
+    assert [{:push, "claim_code_renew", _}] = Session.renew_claim(expiring, @now)
+
+    {claimed, _} = Session.joined(session, %{"site_id" => "s1"}, @now)
+    assert Session.renew_claim(claimed, @now) == []
+  end
+
+  test "stores a renewed claim code", %{session: session} do
+    reply = {:ok, %{"claim_code" => "WXYZ-2345", "expires_at" => "2026-11-29T12:00:00Z"}}
+    {session, actions} = Session.reply(session, "claim_code_renew", reply)
+
+    assert session.claim["code"] == "WXYZ-2345"
+    assert [{:claim, %{"code" => "WXYZ-2345"}}] = stores(actions)
+  end
+
+  test "being claimed forgets the claim code", %{session: session} do
+    {session, actions} = Session.handle(session, "claimed", %{"site_id" => "s1"})
+    assert session.site_id == "s1"
+    assert [{:claim, nil}] = stores(actions)
+  end
+
+  test "stores configs and plans and acknowledges them", %{session: session} do
+    {session, actions} =
+      Session.handle(session, "config", %{"version" => 3, "payload" => %{"schema" => 1}})
+
+    assert [{:config, %{"version" => 3, "payload" => %{"schema" => 1}}}] = stores(actions)
+    assert [{"config_applied", %{"version" => 3}}] = pushes(actions)
+
+    plan = %{"version" => 7, "expires_at" => "2026-11-28T12:00:00Z", "slots" => []}
+    {session, actions} = Session.handle(session, "plan", plan)
+    assert [{:plan, ^plan}] = stores(actions)
+    assert [{"plan_applied", %{"version" => 7}}] = pushes(actions)
+
+    assert %{"applied_config_version" => 3, "applied_plan_version" => 7} =
+             Session.heartbeat(session)
+
+    {session, actions} =
+      Session.handle(session, "plan_revoked", %{"version" => 7, "reason" => "site_paused"})
+
+    assert [{:plan, nil}] = stores(actions)
+    assert %{"applied_plan_version" => nil} = Session.heartbeat(session)
+  end
+
+  test "refuses commissioning tests while control is off", %{session: session} do
+    {_session, actions} =
+      Session.handle(session, "commissioning_run", %{
+        "test_id" => "t1",
+        "test_type" => "export_limit"
+      })
+
+    assert [
+             {"commissioning_result",
+              %{"test_id" => "t1", "status" => "failed", "result" => %{"reason" => "control_off"}}}
+           ] = pushes(actions)
+  end
+
+  test "a release makes it register again", %{session: session} do
+    assert {_session, actions} = Session.handle(session, "released", %{})
+    assert :reregister in actions
+  end
+
+  test "unknown messages are ignored", %{session: session} do
+    assert {^session, [{:log, :warning, _}]} = Session.handle(session, "launch_rockets", %{})
+  end
+end
