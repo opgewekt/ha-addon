@@ -1,19 +1,23 @@
 defmodule OpgewektAgent.Commissioning do
   @moduledoc """
   Commissioning tests the box can run without controlling anything:
-  `grid_meter_reading` and `pv_reading` only watch the device's power
-  readings for 30 seconds and check that they arrive and are plausible.
-  They run whatever the `control` option, because they write nothing.
+  `grid_meter_reading`, `pv_reading` and `battery_reading` only watch the
+  device's readings for 30 seconds and check that they arrive and are
+  plausible. They run whatever the `control` option, because they write
+  nothing.
 
-  Tests that write (battery, export limit, charger, heat pump, switches)
-  stay refused with reason `control_off` until the control loop exists.
+  Tests that write (battery set-points, export limit, charger, heat pump,
+  switches) stay refused with reason `control_off` until the control loop
+  exists.
 
-  Pure apart from `sample/1`, which reads the current states.
+  Readings go through `OpgewektAgent.Telemetry.Sources`, so a battery's
+  separate charge and discharge sensors are combined into `power` as in
+  telemetry. Pure apart from `sample/2`, which reads the current states.
   """
 
-  alias OpgewektAgent.HA.Reading
+  alias OpgewektAgent.Telemetry.Sources
 
-  @read_only ~w(grid_meter_reading pv_reading)
+  @read_only ~w(grid_meter_reading pv_reading battery_reading)
   @samples 6
   @interval_ms 5_000
 
@@ -24,31 +28,28 @@ defmodule OpgewektAgent.Commissioning do
   def plan, do: {@samples, @interval_ms}
 
   @doc """
-  The power readings of a `commissioning_run`'s asset right now: the
-  converted values of its `power` role entities (`power`, `power_l1`, ...),
-  `:missing` for unusable states.
+  The readings of a `commissioning_run`'s asset right now: power (`power`,
+  `power_l1`, ...) and state of charge, converted, `:missing` for unusable
+  states.
   """
   @spec sample(map(), (String.t() -> map() | nil)) :: %{String.t() => {:ok, float()} | :missing}
   def sample(run, state_fun \\ &OpgewektAgent.HA.state/1) do
-    for {role, %{"entity_id" => entity_id} = mapping} <- power_entities(run), into: %{} do
-      state = state_fun.(entity_id)
-      {role, Reading.value(state && state["state"], mapping)}
-    end
+    for source <- sources(run), into: %{}, do: {source.metric, Sources.value(source, state_fun)}
   end
 
-  defp power_entities(run) do
-    run
-    |> get_in(["asset", "entities"])
-    |> Kernel.||(%{})
-    |> Enum.filter(fn {role, mapping} ->
-      String.starts_with?(role, "power") and mapping["direction"] == "read"
-    end)
+  defp sources(run) do
+    asset = Map.put_new(run["asset"] || %{}, "id", run["asset_id"] || "asset")
+
+    %{"payload" => %{"assets" => [asset]}}
+    |> Sources.from_config()
+    |> Enum.filter(&(&1.metric == "soc" or String.starts_with?(&1.metric, "power")))
   end
 
   @doc """
   The `commissioning_result` for a reading test from its samples (a list of
-  `sample/1` results): passed when every sample has a value for the main
-  power role and all values are plausible for the device.
+  `sample/2` results): passed when every sample has the readings the test
+  needs (power; for a battery also its state of charge) and all are
+  plausible.
   """
   @spec evaluate(map(), [map()]) :: map()
   def evaluate(%{"test_id" => test_id} = run, samples) do
@@ -57,39 +58,54 @@ defmodule OpgewektAgent.Commissioning do
   end
 
   defp check(run, samples) do
-    role =
-      if Map.has_key?(get_in(run, ["asset", "entities"]) || %{}, "power"), do: "power", else: nil
-
-    values =
-      for sample <- samples,
-          {:ok, value} <- [Map.get(sample, role || "power", :missing)],
-          do: value
+    metrics = run |> sources() |> MapSet.new(& &1.metric)
+    power = values(samples, "power")
 
     cond do
-      is_nil(role) ->
+      "power" not in metrics ->
         {"failed", %{"reason" => "no_power_entity"}}
 
-      length(values) < length(samples) or values == [] ->
+      run["test_type"] == "battery_reading" and "soc" not in metrics ->
+        {"failed", %{"reason" => "no_soc_entity"}}
+
+      missing?(samples, power) or
+          (run["test_type"] == "battery_reading" and missing?(samples, values(samples, "soc"))) ->
         {"failed",
          %{
            "reason" => "missing_readings",
            "samples" => length(samples),
-           "values" => length(values)
+           "values" => length(power)
          }}
 
-      not Enum.all?(values, &plausible?(run, &1)) ->
+      not Enum.all?(power, &plausible?(run, &1)) ->
         {"failed",
-         %{"reason" => "implausible", "min_w" => Enum.min(values), "max_w" => Enum.max(values)}}
+         %{"reason" => "implausible", "min_w" => Enum.min(power), "max_w" => Enum.max(power)}}
+
+      run["test_type"] == "battery_reading" and
+          not Enum.all?(values(samples, "soc"), &(&1 >= 0 and &1 <= 100)) ->
+        {"failed", %{"reason" => "implausible_soc"}}
 
       true ->
-        {"passed",
-         %{"samples" => length(values), "min_w" => Enum.min(values), "max_w" => Enum.max(values)}}
+        {"passed", passed(run, samples, power)}
     end
   end
 
-  # A house connection stays well under 100 kW either way; solar panels
-  # produce between 0 (a little negative at night) and their peak, with
-  # some margin
+  defp values(samples, metric),
+    do: for(sample <- samples, {:ok, value} <- [Map.get(sample, metric, :missing)], do: value)
+
+  defp missing?(samples, values), do: values == [] or length(values) < length(samples)
+
+  defp passed(run, samples, power) do
+    result = %{"samples" => length(power), "min_w" => Enum.min(power), "max_w" => Enum.max(power)}
+
+    if run["test_type"] == "battery_reading",
+      do: Map.put(result, "soc_pct", List.last(values(samples, "soc"))),
+      else: result
+  end
+
+  # A house connection or battery stays well under 100 kW either way; solar
+  # panels produce between 0 (a little negative at night) and their peak,
+  # with some margin
   defp plausible?(%{"test_type" => "pv_reading"} = run, value) do
     peak = get_in(run, ["asset", "specs", "peak_power_w"])
     max = if is_number(peak) and peak > 0, do: peak * 1.3, else: 100_000

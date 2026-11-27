@@ -79,4 +79,55 @@ defmodule OpgewektAgent.CommissioningTest do
 
     assert %{"status" => "failed"} = Commissioning.evaluate(pv, [%{"power" => {:ok, 12_000.0}}])
   end
+
+  describe "battery_reading" do
+    @battery %{
+      "power_charge" => %{"entity_id" => "sensor.charge", "direction" => "read"},
+      "power_discharge" => %{"entity_id" => "sensor.discharge", "direction" => "read"},
+      "soc" => %{"entity_id" => "sensor.soc", "direction" => "read"}
+    }
+
+    defp battery_run(entities \\ @battery) do
+      %{
+        "test_id" => "t9",
+        "test_type" => "battery_reading",
+        "asset" => %{"kind" => "battery", "entities" => entities}
+      }
+    end
+
+    test "is read-only, and combines charging and discharging into power" do
+      assert Commissioning.read_only?("battery_reading")
+
+      states = %{
+        "sensor.charge" => %{"state" => "0"},
+        "sensor.discharge" => %{"state" => "212"},
+        "sensor.soc" => %{"state" => "67"}
+      }
+
+      assert Commissioning.sample(battery_run(), &states[&1]) == %{
+               "power" => {:ok, -212.0},
+               "soc" => {:ok, 67.0}
+             }
+    end
+
+    test "passes with power and charge in every sample" do
+      samples = for w <- [-212.0, 0.0, 1500.0], do: %{"power" => {:ok, w}, "soc" => {:ok, 67.0}}
+
+      assert %{"status" => "passed", "result" => %{"samples" => 3, "soc_pct" => 67.0}} =
+               Commissioning.evaluate(battery_run(), samples)
+    end
+
+    test "fails without a charge entity, a missing charge or an impossible one" do
+      assert %{"result" => %{"reason" => "no_soc_entity"}} =
+               Commissioning.evaluate(battery_run(Map.delete(@battery, "soc")), [])
+
+      assert %{"result" => %{"reason" => "missing_readings"}} =
+               Commissioning.evaluate(battery_run(), [%{"power" => {:ok, 1.0}, "soc" => :missing}])
+
+      assert %{"result" => %{"reason" => "implausible_soc"}} =
+               Commissioning.evaluate(battery_run(), [
+                 %{"power" => {:ok, 1.0}, "soc" => {:ok, 140.0}}
+               ])
+    end
+  end
 end
