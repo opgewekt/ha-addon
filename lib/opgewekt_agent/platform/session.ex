@@ -13,11 +13,15 @@ defmodule OpgewektAgent.Platform.Session do
     * `{:status, map}` - update the status page
     * `{:log, level, text}` - log a line
     * `:send_inventory` - send Home Assistant's inventory, if it has one
+    * `{:run_reading_test, run}` - run a read-only commissioning test
+      (`OpgewektAgent.Commissioning`) and report it with `test_finished/2`
+    * `{:cancel_test, test_id}` - stop a running test
     * `:reregister` - the box was released: forget the token, register again
 
   Until the control loop exists (M19) the box doesn't steer anything: it
   reports `edge_mode` `unknown`, acknowledges configs and plans once they
-  are stored, and refuses commissioning tests with reason `control_off`.
+  are stored, runs the read-only commissioning tests and refuses the others
+  with reason `control_off`.
   """
 
   defstruct [
@@ -27,7 +31,9 @@ defmodule OpgewektAgent.Platform.Session do
     :claim,
     :config_version,
     :plan_version,
-    ha_version: nil
+    ha_version: nil,
+    running_tests: MapSet.new(),
+    finished_tests: %{}
   ]
 
   @type t :: %__MODULE__{}
@@ -37,6 +43,8 @@ defmodule OpgewektAgent.Platform.Session do
           | {:status, map()}
           | {:log, :info | :warning | :error, String.t()}
           | :send_inventory
+          | {:run_reading_test, map()}
+          | {:cancel_test, String.t()}
           | :reregister
 
   @protocol 1
@@ -53,7 +61,8 @@ defmodule OpgewektAgent.Platform.Session do
       hardware_id: hardware_id,
       claim: stored[:claim],
       config_version: get_in(stored, [:config, "version"]),
-      plan_version: get_in(stored, [:plan, "version"])
+      plan_version: get_in(stored, [:plan, "version"]),
+      finished_tests: stored[:tests] || %{}
     }
   end
 
@@ -177,15 +186,41 @@ defmodule OpgewektAgent.Platform.Session do
   end
 
   def handle(session, "commissioning_run", %{"test_id" => test_id} = run) do
-    {session,
-     [
-       {:log, :warning, "Refusing commissioning test #{run["test_type"]}: control is off"},
-       {:push, "commissioning_result",
-        %{"test_id" => test_id, "status" => "failed", "result" => %{"reason" => "control_off"}}}
-     ]}
+    cond do
+      # Sent again after a reconnect: report the outcome again
+      result = session.finished_tests[test_id] ->
+        {session, [{:push, "commissioning_result", result}]}
+
+      test_id in session.running_tests ->
+        {session, []}
+
+      OpgewektAgent.Commissioning.read_only?(run["test_type"]) ->
+        {%{session | running_tests: MapSet.put(session.running_tests, test_id)},
+         [
+           {:log, :info, "Running commissioning test #{run["test_type"]}"},
+           {:push, "commissioning_started", %{"test_id" => test_id}},
+           {:run_reading_test, run}
+         ]}
+
+      true ->
+        result = %{
+          "test_id" => test_id,
+          "status" => "failed",
+          "result" => %{"reason" => "control_off"}
+        }
+
+        {session,
+         [
+           {:log, :warning, "Refusing commissioning test #{run["test_type"]}: control is off"},
+           {:push, "commissioning_result", result}
+         ]}
+    end
   end
 
-  def handle(session, "commissioning_cancelled", _payload), do: {session, []}
+  def handle(session, "commissioning_cancelled", %{"test_id" => test_id}) do
+    {%{session | running_tests: MapSet.delete(session.running_tests, test_id)},
+     [{:cancel_test, test_id}, {:log, :info, "Commissioning test cancelled"}]}
+  end
 
   def handle(session, "inventory_request", _payload),
     do: {session, [{:log, :info, "Inventory requested"}, :send_inventory]}
@@ -195,4 +230,28 @@ defmodule OpgewektAgent.Platform.Session do
 
   def handle(session, event, _payload),
     do: {session, [{:log, :warning, "Ignoring unknown message #{event}"}]}
+
+  @doc """
+  A reading test finished: reports it, and remembers the outcome (the last
+  20) so it can be reported again when the platform resends the test.
+  """
+  @spec test_finished(t(), map()) :: {t(), [action()]}
+  def test_finished(session, %{"test_id" => test_id, "status" => status} = result) do
+    finished =
+      session.finished_tests
+      |> Map.put(test_id, result)
+      |> Enum.take(-20)
+      |> Map.new()
+
+    {%{
+       session
+       | running_tests: MapSet.delete(session.running_tests, test_id),
+         finished_tests: finished
+     },
+     [
+       {:store, :tests, finished},
+       {:log, :info, "Commissioning test #{status}"},
+       {:push, "commissioning_result", result}
+     ]}
+  end
 end

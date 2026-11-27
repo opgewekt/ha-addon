@@ -51,7 +51,8 @@ defmodule OpgewektAgent.Platform.Link do
         heartbeat_timer: nil,
         heartbeat_interval: 30,
         unavailable_attempts: 0,
-        reregistering?: false
+        reregistering?: false,
+        tests: %{}
       )
 
     {:ok, socket, {:continue, :start}}
@@ -162,7 +163,8 @@ defmodule OpgewektAgent.Platform.Link do
       Session.new(credentials, %{
         claim: Store.get(store, :claim),
         config: Store.get(store, :config),
-        plan: Store.get(store, :plan)
+        plan: Store.get(store, :plan),
+        tests: Store.get(store, :tests)
       })
 
     status(socket, %{
@@ -301,6 +303,34 @@ defmodule OpgewektAgent.Platform.Link do
 
   def handle_info(:register, socket), do: {:noreply, register(socket)}
 
+  # One sample of a running reading test; the last one finishes it
+  def handle_info({:sample_test, test_id}, socket) do
+    case socket.assigns.tests do
+      %{^test_id => %{run: run, samples: samples}} ->
+        samples = [OpgewektAgent.Commissioning.sample(run) | samples]
+        {count, interval} = OpgewektAgent.Commissioning.plan()
+
+        if length(samples) >= count do
+          result = OpgewektAgent.Commissioning.evaluate(run, Enum.reverse(samples))
+          {session, actions} = Session.test_finished(socket.assigns.session, result)
+
+          socket =
+            socket
+            |> assign(session: session, tests: Map.delete(socket.assigns.tests, test_id))
+            |> perform(actions)
+
+          {:noreply, socket}
+        else
+          Process.send_after(self(), {:sample_test, test_id}, interval)
+          tests = Map.put(socket.assigns.tests, test_id, %{run: run, samples: samples})
+          {:noreply, assign(socket, :tests, tests)}
+        end
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
   # Home Assistant's states arrived, or its inventory changed
   def handle_info({:home_assistant, event}, socket)
       when event in [:ha_ready, :inventory_changed] do
@@ -373,6 +403,14 @@ defmodule OpgewektAgent.Platform.Link do
         socket
     end
   end
+
+  defp perform_one({:run_reading_test, %{"test_id" => test_id} = run}, socket) do
+    send(self(), {:sample_test, test_id})
+    assign(socket, :tests, Map.put(socket.assigns.tests, test_id, %{run: run, samples: []}))
+  end
+
+  defp perform_one({:cancel_test, test_id}, socket),
+    do: assign(socket, :tests, Map.delete(socket.assigns.tests, test_id))
 
   defp perform_one(:reregister, socket), do: reregister(socket)
 
