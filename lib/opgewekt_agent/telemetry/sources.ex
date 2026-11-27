@@ -9,6 +9,10 @@ defmodule OpgewektAgent.Telemetry.Sources do
   entity's latest state in Home Assistant, converted with the mapping
   (`OpgewektAgent.HA.Reading`); a missing state gives no sample, never 0.
 
+  A battery that maps `power_charge` and `power_discharge` (two positive
+  sensors) instead of `power` gets one `power` source combining them:
+  charge minus discharge, positive when charging.
+
   Pure; `read/3` takes a function for the states.
   """
 
@@ -24,29 +28,78 @@ defmodule OpgewektAgent.Telemetry.Sources do
           metric: String.t(),
           entity_id: String.t(),
           mapping: map(),
-          every_s: 10 | 60
+          every_s: 10 | 60,
+          parts: [{String.t(), map(), 1 | -1}] | nil
         }
 
   @doc "The sources of a stored config (`%{\"version\", \"payload\"}`), or [] without one."
   @spec from_config(map() | nil) :: [source()]
   def from_config(%{"payload" => %{"assets" => assets}}) when is_list(assets) do
-    for %{"id" => asset_id} = asset <- assets,
-        {role, %{"direction" => "read", "entity_id" => entity_id} = mapping} <-
-          Enum.sort(asset["entities"] || %{}),
-        every_s = rate(role) do
-      %{
-        asset_id: asset_id,
-        asset: asset["name"] || asset["kind"] || asset_id,
-        kind: asset["kind"],
-        metric: role,
-        entity_id: entity_id,
-        mapping: mapping,
-        every_s: every_s
-      }
-    end
+    Enum.flat_map(assets, fn
+      %{"id" => _} = asset -> asset_sources(asset)
+      _asset -> []
+    end)
   end
 
   def from_config(_config), do: []
+
+  defp asset_sources(asset) do
+    entities =
+      for {role, %{"direction" => "read", "entity_id" => _} = mapping} <- asset["entities"] || %{},
+          into: %{},
+          do: {role, mapping}
+
+    single =
+      for {role, mapping} <- Enum.sort(entities), every_s = rate(role) do
+        source(asset, role, mapping, every_s, nil)
+      end
+
+    parts =
+      for {role, sign} <- [{"power_charge", 1}, {"power_discharge", -1}],
+          mapping = entities[role],
+          do: {mapping["entity_id"], mapping, sign}
+
+    if parts != [] and not Map.has_key?(entities, "power") do
+      [{_entity_id, mapping, _sign} | _] = parts
+      single ++ [source(asset, "power", mapping, 10, parts)]
+    else
+      single
+    end
+  end
+
+  defp source(asset, role, mapping, every_s, parts) do
+    %{
+      asset_id: asset["id"],
+      asset: asset["name"] || asset["kind"] || asset["id"],
+      kind: asset["kind"],
+      metric: role,
+      entity_id: mapping["entity_id"],
+      mapping: mapping,
+      every_s: every_s,
+      parts: parts
+    }
+  end
+
+  @doc """
+  The current value of a source in the platform's units, or `:missing`. A
+  combined source is missing when any of its parts is.
+  """
+  @spec value(source(), (String.t() -> map() | nil)) :: {:ok, float()} | :missing
+  def value(%{parts: [_ | _] = parts}, state_fun) do
+    Enum.reduce_while(parts, {:ok, 0.0}, fn {entity_id, mapping, sign}, {:ok, sum} ->
+      case entity_value(entity_id, mapping, state_fun) do
+        {:ok, value} -> {:cont, {:ok, sum + sign * value}}
+        :missing -> {:halt, :missing}
+      end
+    end)
+  end
+
+  def value(source, state_fun), do: entity_value(source.entity_id, source.mapping, state_fun)
+
+  defp entity_value(entity_id, mapping, state_fun) do
+    state = state_fun.(entity_id)
+    Reading.value(state && state["state"], mapping)
+  end
 
   defp rate(role) when role in @every_10_s, do: 10
   defp rate(role) when role in @every_60_s, do: 60
@@ -61,8 +114,7 @@ defmodule OpgewektAgent.Telemetry.Sources do
   def live(sources, state_fun) do
     for %{metric: metric, kind: kind} = source <- sources,
         is_binary(kind) and (metric == "soc" or String.starts_with?(metric, "power")),
-        state = state_fun.(source.entity_id),
-        {:ok, value} <- [Reading.value(state && state["state"], source.mapping)] do
+        {:ok, value} <- [value(source, state_fun)] do
       %{"asset_id" => source.asset_id, "kind" => kind, "metric" => metric, "value" => value}
     end
   end
@@ -91,9 +143,7 @@ defmodule OpgewektAgent.Telemetry.Sources do
     ts = slot |> DateTime.from_unix!() |> DateTime.to_iso8601()
 
     Enum.reduce(Enum.reverse(sources), {[], []}, fn source, {samples, seen} ->
-      state = state_fun.(source.entity_id)
-
-      case Reading.value(state && state["state"], source.mapping) do
+      case value(source, state_fun) do
         {:ok, value} ->
           sample = %{
             "metric" => source.metric,

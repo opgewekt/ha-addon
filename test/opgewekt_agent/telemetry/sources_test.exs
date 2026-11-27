@@ -97,6 +97,42 @@ defmodule OpgewektAgent.Telemetry.SourcesTest do
            ]
   end
 
+  test "a battery with separate charge and discharge sensors gets one signed power" do
+    config = %{
+      "payload" => %{
+        "assets" => [
+          %{
+            "id" => "bat",
+            "kind" => "battery",
+            "entities" => %{
+              "power_charge" => %{"entity_id" => "sensor.charge", "direction" => "read"},
+              "power_discharge" => %{"entity_id" => "sensor.discharge", "direction" => "read"},
+              "soc" => %{"entity_id" => "sensor.soc", "direction" => "read"}
+            }
+          }
+        ]
+      }
+    }
+
+    sources = Sources.from_config(config)
+    assert Enum.map(sources, &{&1.metric, &1.every_s}) == [{"soc", 60}, {"power", 10}]
+
+    states = %{
+      "sensor.charge" => %{"state" => "0"},
+      "sensor.discharge" => %{"state" => "212"},
+      "sensor.soc" => %{"state" => "67"}
+    }
+
+    assert [
+             %{"metric" => "soc", "value" => 67.0},
+             %{"metric" => "power", "kind" => "battery", "value" => -212.0}
+           ] = Sources.live(sources, &states[&1])
+
+    # One part missing: no power
+    states = Map.put(states, "sensor.charge", %{"state" => "unavailable"})
+    assert [%{"metric" => "soc"}] = Sources.live(sources, &states[&1])
+  end
+
   test "reads converted values; missing states give no sample" do
     states = %{
       "sensor.p1_power" => %{"state" => "250"},
