@@ -124,6 +124,43 @@ defmodule OpgewektAgent.Platform.LinkTest do
     assert_receive {:registered, _, _, _}, 2_000
   end
 
+  test "sends live readings while the platform asks for them", %{store: store} = c do
+    :ok =
+      Store.put(store, :config, %{
+        "version" => 1,
+        "payload" => %{
+          "assets" => [
+            %{
+              "id" => "p1",
+              "kind" => "grid_meter",
+              "entities" => %{"power" => %{"entity_id" => "sensor.p", "direction" => "read"}}
+            }
+          ]
+        }
+      })
+
+    client =
+      c.start_link.(state_fun: fn _ -> %{"state" => "-250"} end, available_fun: fn -> true end)
+
+    accept_connect(client)
+    assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+    push(client, "box:box-1", "live_request", %{"interval_s" => 1, "seconds" => 2})
+
+    reading = %{
+      "asset_id" => "p1",
+      "kind" => "grid_meter",
+      "metric" => "power",
+      "value" => -250.0
+    }
+
+    assert_push("box:box-1", "live", %{"readings" => [^reading]})
+    assert_push("box:box-1", "live", %{"readings" => [^reading]}, _ref, 1_500)
+
+    # Two seconds, one per second: then it stops
+    refute_push("box:box-1", "live", _, 1_500)
+  end
+
   describe "telemetry and events" do
     setup %{store: store, dir: dir} do
       :ok =

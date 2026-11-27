@@ -38,6 +38,7 @@ defmodule OpgewektAgent.Platform.Link do
   Options: `:options` (`OpgewektAgent.Options`), and for tests `:store`,
   `:status`, `:registration` (a module with `register/3`), `:serial_files`,
   `:telemetry` and `:events` (their servers, nil for none), `:reply_timeout_ms`,
+  `:state_fun` and `:available_fun` (Home Assistant, for live readings),
   `:test_mode` (Slipstream's test mode, see `Slipstream.SocketTest`) and
   `:name`.
   """
@@ -67,7 +68,13 @@ defmodule OpgewektAgent.Platform.Link do
         events: Keyword.get(opts, :events, OpgewektAgent.Events),
         # channel => %{ref, id, timer} while a message waits for its reply
         outbox: %{},
-        reply_timeout_ms: Keyword.get(opts, :reply_timeout_ms, @reply_timeout_ms)
+        reply_timeout_ms: Keyword.get(opts, :reply_timeout_ms, @reply_timeout_ms),
+        state_fun: Keyword.get(opts, :state_fun, &OpgewektAgent.HA.state/1),
+        available_fun: Keyword.get(opts, :available_fun, &OpgewektAgent.HA.available?/0),
+        # Live readings while someone watches: until (monotonic ms), every (ms)
+        live_until: nil,
+        live_interval: 2_000,
+        live_timer: nil
       )
 
     {:ok, socket, {:continue, :start}}
@@ -326,6 +333,20 @@ defmodule OpgewektAgent.Platform.Link do
 
   def handle_info(:register, socket), do: {:noreply, register(socket)}
 
+  # Live readings, while the platform keeps asking for them
+  def handle_info(:live_tick, socket) do
+    socket = assign(socket, :live_timer, nil)
+    now = System.monotonic_time(:millisecond)
+
+    if socket.assigns.live_until && now < socket.assigns.live_until do
+      socket = send_live(socket)
+      timer = Process.send_after(self(), :live_tick, socket.assigns.live_interval)
+      {:noreply, assign(socket, :live_timer, timer)}
+    else
+      {:noreply, assign(socket, :live_until, nil)}
+    end
+  end
+
   # Telemetry sealed a minute, or an event was recorded
   def handle_info({:outbox_ready, channel}, socket), do: {:noreply, deliver(socket, channel)}
   def handle_info({:deliver, channel}, socket), do: {:noreply, deliver(socket, channel)}
@@ -343,8 +364,40 @@ defmodule OpgewektAgent.Platform.Link do
     end
   end
 
-  # One sample of a running reading test; the last one finishes it
+  # One sample of a running reading test; the last one finishes it. While
+  # Home Assistant's states aren't current (just reconnected), wait
   def handle_info({:sample_test, test_id}, socket) do
+    case socket.assigns.tests do
+      %{^test_id => _} ->
+        if socket.assigns.available_fun.() do
+          sample_test(socket, test_id)
+        else
+          {_count, interval} = OpgewektAgent.Commissioning.plan()
+          Process.send_after(self(), {:sample_test, test_id}, interval)
+          {:noreply, socket}
+        end
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  # Home Assistant's states arrived, or its inventory changed
+  def handle_info({:home_assistant, event}, socket)
+      when event in [:ha_ready, :inventory_changed] do
+    if socket.assigns.session && joined?(socket, Session.topic(socket.assigns.session)),
+      do: {:noreply, perform(socket, [:send_inventory])},
+      else: {:noreply, socket}
+  end
+
+  def handle_info(:rejoin, socket) do
+    session = socket.assigns.session
+    {:noreply, rejoin(socket, Session.topic(session), Session.join_params(session))}
+  end
+
+  def handle_info(_message, socket), do: {:noreply, socket}
+
+  defp sample_test(socket, test_id) do
     case socket.assigns.tests do
       %{^test_id => %{run: run, samples: samples}} ->
         samples = [OpgewektAgent.Commissioning.sample(run) | samples]
@@ -370,21 +423,6 @@ defmodule OpgewektAgent.Platform.Link do
         {:noreply, socket}
     end
   end
-
-  # Home Assistant's states arrived, or its inventory changed
-  def handle_info({:home_assistant, event}, socket)
-      when event in [:ha_ready, :inventory_changed] do
-    if socket.assigns.session && joined?(socket, Session.topic(socket.assigns.session)),
-      do: {:noreply, perform(socket, [:send_inventory])},
-      else: {:noreply, socket}
-  end
-
-  def handle_info(:rejoin, socket) do
-    session = socket.assigns.session
-    {:noreply, rejoin(socket, Session.topic(session), Session.join_params(session))}
-  end
-
-  def handle_info(_message, socket), do: {:noreply, socket}
 
   defp schedule_heartbeat(socket) do
     socket = cancel_heartbeat(socket)
@@ -452,9 +490,44 @@ defmodule OpgewektAgent.Platform.Link do
   defp perform_one({:cancel_test, test_id}, socket),
     do: assign(socket, :tests, Map.delete(socket.assigns.tests, test_id))
 
+  defp perform_one({:live, interval_ms, duration_ms}, socket) do
+    socket =
+      assign(socket,
+        live_until: System.monotonic_time(:millisecond) + duration_ms,
+        live_interval: interval_ms
+      )
+
+    # Starts at once; a running loop just continues for longer
+    if socket.assigns.live_timer do
+      socket
+    else
+      send(self(), :live_tick)
+      assign(socket, :live_timer, :starting)
+    end
+  end
+
   defp perform_one(:deliver, socket), do: Enum.reduce(Outbox.channels(), socket, &deliver(&2, &1))
 
   defp perform_one(:reregister, socket), do: reregister(socket)
+
+  ## Live readings
+
+  # Fire and forget: a lost message is replaced by the next one
+  defp send_live(socket) do
+    with %Session{site_id: site_id} = session when is_binary(site_id) <- socket.assigns.session,
+         true <- joined?(socket, Session.topic(session)),
+         true <- socket.assigns.available_fun.() do
+      readings =
+        socket.assigns.store
+        |> Store.get(:config)
+        |> OpgewektAgent.Telemetry.Sources.from_config()
+        |> OpgewektAgent.Telemetry.Sources.live(socket.assigns.state_fun)
+
+      push(socket, Session.topic(session), "live", %{"readings" => readings})
+    end
+
+    socket
+  end
 
   ## Telemetry and events
 

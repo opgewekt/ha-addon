@@ -66,6 +66,16 @@ defmodule OpgewektAgent.Platform.SessionTest do
     assert :deliver in actions
   end
 
+  test "a live request asks for readings at a bounded rate", %{session: session} do
+    assert {_, [{:live, 2_000, 60_000}]} =
+             Session.handle(session, "live_request", %{"interval_s" => 2, "seconds" => 60})
+
+    assert {_, [{:live, 1_000, 300_000}]} =
+             Session.handle(session, "live_request", %{"interval_s" => 0, "seconds" => 9_999})
+
+    assert {_, [{:live, 2_000, 60_000}]} = Session.handle(session, "live_request", %{})
+  end
+
   test "a claimed box sends its inventory on join and on request", %{session: session} do
     {_session, actions} = Session.joined(session, %{"site_id" => "s1"}, @now)
     assert :send_inventory in actions
