@@ -2,7 +2,7 @@ defmodule OpgewektAgent.MixProject do
   use Mix.Project
 
   # Must equal `version` in addon/config.yaml (checked by a test)
-  @version "0.2.0"
+  @version "0.3.0"
 
   def project do
     [
@@ -26,7 +26,9 @@ defmodule OpgewektAgent.MixProject do
   defp deps do
     [
       # Phoenix Channels client for the platform link (phase 2 decision 1)
-      {:slipstream, "~> 1.3"}
+      {:slipstream, "~> 1.3"},
+      # Home Assistant's websocket API (already a dependency of Slipstream)
+      {:mint_web_socket, "~> 1.0"}
     ]
   end
 

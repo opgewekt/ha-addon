@@ -1,0 +1,329 @@
+defmodule OpgewektAgent.HA do
+  @moduledoc """
+  The connection to Home Assistant's websocket API: entity states, kept up
+  to date through `state_changed` events, and the entity and device
+  registries for the inventory.
+
+  In the add-on it connects to `ws://supervisor/core/websocket` with the
+  Supervisor token; in development to `HA_URL` with `HA_TOKEN` (see
+  `config/runtime.exs`). It reconnects with backoff when Home Assistant
+  restarts, and sends a ping every 30 s.
+
+  States are kept in an ETS table, so readers (telemetry, control) don't
+  wait for this process. `state/1` and `inventory/0` are the public API.
+  When the first full set of states has arrived, and whenever the
+  inventory changes, `OpgewektAgent.Platform.Link` is told.
+  """
+  use GenServer
+
+  require Logger
+
+  alias OpgewektAgent.HA.Inventory
+  alias OpgewektAgent.Status
+
+  @table __MODULE__.States
+  @backoff_ms [1_000, 2_000, 5_000, 10_000, 30_000]
+  @ping_ms 30_000
+
+  # Command ids for the replies we wait for
+  @get_states 1
+  @subscribe 2
+  @entity_registry 3
+  @device_registry 4
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @doc "The current state of an entity (`%{\"state\" => ..., \"attributes\" => ...}`), or nil."
+  @spec state(String.t()) :: map() | nil
+  def state(entity_id) do
+    case :ets.lookup(@table, entity_id) do
+      [{^entity_id, state}] -> state
+      [] -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  @doc "The inventory (`%{hash:, entities:}`), or nil before the first states arrived."
+  @spec inventory() :: map() | nil
+  def inventory do
+    GenServer.call(__MODULE__, :inventory)
+  catch
+    :exit, _ -> nil
+  end
+
+  @doc "The Home Assistant version, or nil."
+  def version do
+    GenServer.call(__MODULE__, :version)
+  catch
+    :exit, _ -> nil
+  end
+
+  ## Server
+
+  @impl true
+  def init(opts) do
+    :ets.new(@table, [:named_table, :set, :protected, read_concurrency: true])
+
+    config =
+      Keyword.get_lazy(opts, :config, fn ->
+        Application.get_env(:opgewekt_agent, :home_assistant)
+      end)
+
+    state = %{
+      config: config,
+      conn: nil,
+      websocket: nil,
+      ref: nil,
+      status: nil,
+      resp_headers: [],
+      next_id: 10,
+      attempt: 0,
+      synced?: false,
+      version: nil,
+      entity_registry: %{},
+      device_registry: %{},
+      inventory: nil
+    }
+
+    if config do
+      send(self(), :connect)
+    else
+      Logger.info("No Home Assistant connection configured")
+      Status.update(%{home_assistant: :not_configured})
+    end
+
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_call(:inventory, _from, state), do: {:reply, state.inventory, state}
+  def handle_call(:version, _from, state), do: {:reply, state.version, state}
+
+  @impl true
+  def handle_info(:connect, state) do
+    case connect(state) do
+      {:ok, state} ->
+        {:noreply, state}
+
+      {:error, reason} ->
+        Logger.warning("Can't connect to Home Assistant: #{inspect(reason)}")
+        {:noreply, retry(state)}
+    end
+  end
+
+  def handle_info(:ping, %{websocket: nil} = state), do: {:noreply, state}
+
+  def handle_info(:ping, state) do
+    Process.send_after(self(), :ping, @ping_ms)
+    {:noreply, send_command(state, %{"type" => "ping"})}
+  end
+
+  def handle_info(message, %{conn: conn} = state) when conn != nil do
+    case Mint.WebSocket.stream(conn, message) do
+      {:ok, conn, responses} ->
+        {:noreply, Enum.reduce(responses, %{state | conn: conn}, &handle_response/2)}
+
+      {:error, conn, reason, _responses} ->
+        Logger.warning("Home Assistant connection lost: #{inspect(reason)}")
+        {:noreply, retry(%{state | conn: conn})}
+
+      :unknown ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  ## Connecting
+
+  defp connect(%{config: config} = state) do
+    uri = URI.parse(config[:url])
+    {http_scheme, ws_scheme} = if uri.scheme == "wss", do: {:https, :wss}, else: {:http, :ws}
+
+    with {:ok, conn} <- Mint.HTTP.connect(http_scheme, uri.host, uri.port, protocols: [:http1]),
+         {:ok, conn, ref} <- Mint.WebSocket.upgrade(ws_scheme, conn, uri.path || "/", []) do
+      {:ok, %{state | conn: conn, ref: ref, websocket: nil, status: nil, resp_headers: []}}
+    else
+      {:error, reason} -> {:error, reason}
+      {:error, _conn, reason} -> {:error, reason}
+    end
+  end
+
+  defp retry(state) do
+    if state.conn, do: Mint.HTTP.close(state.conn)
+    delay = Enum.at(@backoff_ms, state.attempt, List.last(@backoff_ms))
+    Process.send_after(self(), :connect, delay)
+    Status.update(%{home_assistant: :disconnected})
+    %{state | conn: nil, websocket: nil, attempt: state.attempt + 1}
+  end
+
+  defp handle_response({:status, ref, status}, %{ref: ref} = state), do: %{state | status: status}
+
+  defp handle_response({:headers, ref, headers}, %{ref: ref} = state),
+    do: %{state | resp_headers: headers}
+
+  defp handle_response({:done, ref}, %{ref: ref, websocket: nil} = state) do
+    case Mint.WebSocket.new(state.conn, ref, state.status, state.resp_headers) do
+      {:ok, conn, websocket} ->
+        %{state | conn: conn, websocket: websocket}
+
+      {:error, conn, reason} ->
+        Logger.warning("Home Assistant refused the websocket: #{inspect(reason)}")
+        retry(%{state | conn: conn})
+    end
+  end
+
+  defp handle_response({:data, ref, data}, %{ref: ref, websocket: websocket} = state)
+       when websocket != nil do
+    case Mint.WebSocket.decode(websocket, data) do
+      {:ok, websocket, frames} ->
+        Enum.reduce(frames, %{state | websocket: websocket}, &handle_frame/2)
+
+      {:error, websocket, reason} ->
+        Logger.warning("Can't decode a Home Assistant frame: #{inspect(reason)}")
+        %{state | websocket: websocket}
+    end
+  end
+
+  defp handle_response(_response, state), do: state
+
+  defp handle_frame({:text, text}, state) do
+    case JSON.decode(text) do
+      {:ok, message} -> handle_message(message, state)
+      {:error, _} -> state
+    end
+  end
+
+  defp handle_frame({:ping, data}, state), do: send_frame(state, {:pong, data})
+
+  defp handle_frame({:close, _code, reason}, state) do
+    Logger.warning("Home Assistant closed the connection: #{inspect(reason)}")
+    retry(state)
+  end
+
+  defp handle_frame(_frame, state), do: state
+
+  ## Home Assistant's protocol
+
+  defp handle_message(%{"type" => "auth_required", "ha_version" => version}, state) do
+    send_frame(
+      %{state | version: version},
+      {:text, JSON.encode!(%{"type" => "auth", "access_token" => state.config[:token]})}
+    )
+  end
+
+  defp handle_message(%{"type" => "auth_ok"}, state) do
+    Logger.info("Connected to Home Assistant #{state.version}")
+    Status.update(%{home_assistant: :connected, ha_version: state.version})
+    Process.send_after(self(), :ping, @ping_ms)
+
+    %{state | attempt: 0}
+    |> send_command(%{"id" => @get_states, "type" => "get_states"})
+    |> send_command(%{
+      "id" => @subscribe,
+      "type" => "subscribe_events",
+      "event_type" => "state_changed"
+    })
+    |> send_command(%{"id" => @entity_registry, "type" => "config/entity_registry/list"})
+    |> send_command(%{"id" => @device_registry, "type" => "config/device_registry/list"})
+  end
+
+  defp handle_message(%{"type" => "auth_invalid", "message" => message}, state) do
+    Logger.error("Home Assistant refused the token: #{message}")
+    Status.update(%{home_assistant: :unauthorized})
+    # A wrong token doesn't fix itself quickly
+    retry(%{state | attempt: length(@backoff_ms)})
+  end
+
+  defp handle_message(%{"id" => @get_states, "success" => true, "result" => states}, state) do
+    :ets.delete_all_objects(@table)
+    :ets.insert(@table, Enum.map(states, &{&1["entity_id"], compact(&1)}))
+    first? = not state.synced?
+    state = %{state | synced?: true} |> refresh_inventory()
+    if first?, do: notify(:ha_ready)
+    state
+  end
+
+  defp handle_message(%{"id" => @entity_registry, "success" => true, "result" => entries}, state) do
+    registry = Map.new(entries, &{&1["entity_id"], Map.take(&1, ["platform", "device_id"])})
+    refresh_inventory(%{state | entity_registry: registry})
+  end
+
+  defp handle_message(%{"id" => @device_registry, "success" => true, "result" => devices}, state) do
+    registry = Map.new(devices, &{&1["id"], Map.take(&1, ["name", "name_by_user"])})
+    refresh_inventory(%{state | device_registry: registry})
+  end
+
+  # Registries need an admin token; without them the inventory has no
+  # integration and uses friendly names
+  defp handle_message(%{"id" => id, "success" => false, "error" => error}, state)
+       when id in [@entity_registry, @device_registry] do
+    Logger.info("Home Assistant registry not available: #{error["message"]}")
+    state
+  end
+
+  defp handle_message(%{"type" => "event", "event" => %{"data" => data}}, state) do
+    case data do
+      %{"entity_id" => entity_id, "new_state" => nil} ->
+        :ets.delete(@table, entity_id)
+        state
+
+      %{"entity_id" => entity_id, "new_state" => new_state} ->
+        :ets.insert(@table, {entity_id, compact(new_state)})
+        state
+
+      _ ->
+        state
+    end
+  end
+
+  defp handle_message(_message, state), do: state
+
+  defp compact(state), do: Map.take(state, ["entity_id", "state", "attributes", "last_changed"])
+
+  defp refresh_inventory(%{synced?: false} = state), do: state
+
+  defp refresh_inventory(state) do
+    states = :ets.tab2list(@table) |> Enum.map(&elem(&1, 1))
+    inventory = Inventory.build(states, state.entity_registry, state.device_registry)
+
+    if state.inventory && state.inventory.hash != inventory.hash, do: notify(:inventory_changed)
+    %{state | inventory: inventory}
+  end
+
+  # Tells the platform link, if it runs
+  defp notify(event) do
+    case Process.whereis(OpgewektAgent.Platform.Link) do
+      nil -> :ok
+      pid -> send(pid, {:home_assistant, event})
+    end
+  end
+
+  defp send_command(state, command) do
+    {id, state} =
+      case command do
+        %{"id" => id} -> {id, state}
+        _ -> {state.next_id, %{state | next_id: state.next_id + 1}}
+      end
+
+    send_frame(state, {:text, JSON.encode!(Map.put(command, "id", id))})
+  end
+
+  defp send_frame(%{websocket: nil} = state, _frame), do: state
+
+  defp send_frame(state, frame) do
+    with {:ok, websocket, data} <- Mint.WebSocket.encode(state.websocket, frame),
+         {:ok, conn} <- Mint.WebSocket.stream_request_body(state.conn, state.ref, data) do
+      %{state | websocket: websocket, conn: conn}
+    else
+      {:error, %Mint.WebSocket{} = websocket, reason} ->
+        Logger.warning("Can't send to Home Assistant: #{inspect(reason)}")
+        %{state | websocket: websocket}
+
+      {:error, conn, reason} ->
+        Logger.warning("Can't send to Home Assistant: #{inspect(reason)}")
+        retry(%{state | conn: conn})
+    end
+  end
+end

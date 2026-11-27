@@ -11,7 +11,7 @@ defmodule OpgewektAgent.Application do
     Logger.info("Opgewekt agent #{OpgewektAgent.version()} starting")
 
     children =
-      [Status, Store] ++
+      [Status, Store, OpgewektAgent.HA] ++
         status_page() ++
         platform_link()
 

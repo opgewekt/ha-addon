@@ -50,7 +50,7 @@ defmodule OpgewektAgent.Status.Page do
 
     {status, body} =
       if to_string(peer) in @allowed_peers,
-        do: {200, render(OpgewektAgent.Status.get())},
+        do: {200, render(OpgewektAgent.Status.get(), readings())},
         else: {403, "Forbidden"}
 
     headers = [
@@ -63,8 +63,28 @@ defmodule OpgewektAgent.Status.Page do
     {:proceed, [{:response, {:response, headers, [body]}}]}
   end
 
-  @doc "The page for a status map."
-  def render(status) do
+  @doc """
+  The mapped readings of the applied config: per active device and read
+  role, the value in the platform's units, or `:missing`.
+  """
+  def readings do
+    case OpgewektAgent.Store.get(:config) do
+      %{"payload" => %{"assets" => assets}} when is_list(assets) ->
+        for asset <- assets,
+            {role, %{"direction" => "read", "entity_id" => entity_id} = mapping} <-
+              Enum.sort(asset["entities"] || %{}) do
+          state = OpgewektAgent.HA.state(entity_id)
+          value = OpgewektAgent.HA.Reading.value(state && state["state"], mapping)
+          %{asset: asset["name"] || asset["kind"], role: role, entity_id: entity_id, value: value}
+        end
+
+      _ ->
+        []
+    end
+  end
+
+  @doc "The page for a status map and the mapped readings."
+  def render(status, readings \\ []) do
     """
     <!doctype html>
     <html lang="en">
@@ -97,6 +117,7 @@ defmodule OpgewektAgent.Status.Page do
       <div class="card">
         <dl>
           <dt>Platform</dt><dd>#{connection_badge(status.connection)}</dd>
+          <dt>Home Assistant</dt><dd>#{ha_badge(status[:home_assistant])}</dd>
           <dt>Installation</dt><dd>#{if status.site_id, do: "linked", else: "not linked yet"}</dd>
           <dt>Configuration</dt><dd>#{version(status.config_version)}</dd>
           <dt>Plan</dt><dd>#{version(status.plan_version)}#{until(status.plan_expires_at)}</dd>
@@ -105,6 +126,7 @@ defmodule OpgewektAgent.Status.Page do
           <dt>Agent</dt><dd>#{escape(OpgewektAgent.version())}</dd>
         </dl>
       </div>
+      #{readings_card(readings)}
       <p class="muted">Refreshes every 10 seconds.</p>
     </main>
     </body>
@@ -134,6 +156,38 @@ defmodule OpgewektAgent.Status.Page do
   defp connection_badge(:registering), do: ~s(<span class="badge wait">registering</span>)
   defp connection_badge(:starting), do: ~s(<span class="badge wait">starting</span>)
   defp connection_badge(_other), do: ~s(<span class="badge bad">disconnected</span>)
+
+  defp ha_badge(:connected), do: ~s(<span class="badge ok">connected</span>)
+  defp ha_badge(:unauthorized), do: ~s(<span class="badge bad">token refused</span>)
+  defp ha_badge(:not_configured), do: ~s(<span class="badge wait">not configured</span>)
+  defp ha_badge(nil), do: ~s(<span class="badge wait">starting</span>)
+  defp ha_badge(_other), do: ~s(<span class="badge bad">disconnected</span>)
+
+  defp readings_card([]), do: ""
+
+  defp readings_card(readings) do
+    rows =
+      Enum.map_join(readings, "", fn reading ->
+        value =
+          case reading.value do
+            {:ok, value} -> "#{format_number(value)} #{unit(reading.role)}"
+            :missing -> ~s(<span class="badge bad">missing</span>)
+          end
+
+        "<dt>#{escape(reading.asset)} · #{escape(reading.role)}</dt><dd>#{value}</dd>"
+      end)
+
+    ~s(<div class="card"><p><strong>Readings</strong></p><dl>#{rows}</dl></div>)
+  end
+
+  defp format_number(value) when abs(value) >= 100, do: value |> round() |> Integer.to_string()
+  defp format_number(value), do: :erlang.float_to_binary(value * 1.0, decimals: 1)
+
+  defp unit("power" <> _), do: "W"
+  defp unit("energy" <> _), do: "Wh"
+  defp unit("soc"), do: "%"
+  defp unit("current" <> _), do: "A"
+  defp unit(_role), do: ""
 
   defp version(nil), do: "–"
   defp version(version), do: "v#{version}"

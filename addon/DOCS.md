@@ -13,8 +13,18 @@ charger) to Opgewekt, which plans when to charge, discharge and consume.
    installation's page in the Opgewekt portal to link this box. The code
    renews itself before it expires.
 
-The panel also shows whether the box is connected, which configuration and
-plan it has, and any problem (for example a wrong secret).
+The panel also shows whether the box is connected to Opgewekt and to Home
+Assistant, which configuration and plan it has, the readings of the mapped
+devices, and any problem (for example a wrong secret).
+
+## What is sent to Opgewekt
+
+- The list of energy-related entities: sensors for power, energy, battery,
+  current and voltage, and the `number`, `select` and `switch` entities,
+  with their unit, integration and device name. Lights, cameras, people,
+  phones and other entities are not sent.
+- Once Opgewekt has mapped devices: their readings (from version 0.4).
+
 
 Opgewekt then maps the devices and tests them remotely. Don't change the
 devices' integrations in Home Assistant without telling Opgewekt.
