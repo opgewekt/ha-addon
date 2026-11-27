@@ -12,6 +12,7 @@ defmodule OpgewektAgent.Platform.Session do
     * `{:store, key, value}` - persist a value (`OpgewektAgent.Store`)
     * `{:status, map}` - update the status page
     * `{:log, level, text}` - log a line
+    * `:send_inventory` - send Home Assistant's inventory, if it has one
     * `:reregister` - the box was released: forget the token, register again
 
   Until the control loop exists (M19) the box doesn't steer anything: it
@@ -35,6 +36,7 @@ defmodule OpgewektAgent.Platform.Session do
           | {:store, atom(), term()}
           | {:status, map()}
           | {:log, :info | :warning | :error, String.t()}
+          | :send_inventory
           | :reregister
 
   @protocol 1
@@ -77,8 +79,8 @@ defmodule OpgewektAgent.Platform.Session do
   end
 
   @doc """
-  Handles the join reply. An unclaimed box renews its claim code when it
-  has none or it expires soon.
+  Handles the join reply. A claimed box sends its inventory; an unclaimed
+  box renews its claim code when it has none or it expires soon.
   """
   @spec joined(t(), map(), DateTime.t()) :: {t(), [action()]}
   def joined(%__MODULE__{} = session, reply, now \\ DateTime.utc_now()) do
@@ -88,7 +90,7 @@ defmodule OpgewektAgent.Platform.Session do
      [
        {:status, %{connection: :connected, site_id: session.site_id}},
        {:log, :info, "Connected to the platform" <> linked(session)}
-     ] ++ renew_claim(session, now)}
+     ] ++ renew_claim(session, now) ++ if(session.site_id, do: [:send_inventory], else: [])}
   end
 
   defp linked(%__MODULE__{site_id: nil}), do: ", not linked to an installation yet"
@@ -139,7 +141,8 @@ defmodule OpgewektAgent.Platform.Session do
      [
        {:store, :claim, nil},
        {:status, %{site_id: site_id, claim: nil}},
-       {:log, :info, "Linked to installation #{site_id}"}
+       {:log, :info, "Linked to installation #{site_id}"},
+       :send_inventory
      ]}
   end
 
@@ -185,7 +188,7 @@ defmodule OpgewektAgent.Platform.Session do
   def handle(session, "commissioning_cancelled", _payload), do: {session, []}
 
   def handle(session, "inventory_request", _payload),
-    do: {session, [{:log, :info, "Inventory requested; not available yet"}]}
+    do: {session, [{:log, :info, "Inventory requested"}, :send_inventory]}
 
   def handle(session, "released", _payload),
     do: {session, [{:log, :warning, "Released by the platform; registering again"}, :reregister]}

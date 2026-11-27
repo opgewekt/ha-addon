@@ -42,6 +42,8 @@ Start the platform (`~/Projects/opgewekt/app`, `mix phx.server` on port
 secret:
 
 ```sh
+# HA_URL and HA_TOKEN (a long-lived token) point the agent at a Home
+# Assistant of your own; in the add-on the Supervisor provides the token
 mkdir -p tmp/data
 echo '{"provisioning_secret":"opw_dev-elektro-demo","platform_url":"http://localhost:4013"}' > tmp/data/options.json
 mix run --no-halt
@@ -58,6 +60,9 @@ open http://localhost:8099        # the status page with the claim code
 | `OpgewektAgent.Platform.Registration` | `POST /api/boxes/register` with the provisioning secret |
 | `OpgewektAgent.Platform.Session` | The box protocol, pure (what to send, store, show) |
 | `OpgewektAgent.Platform.Link` | The Phoenix Channels connection (Slipstream), heartbeats, retries |
+| `OpgewektAgent.HA` | Home Assistant's websocket API: states (live), registries, the inventory |
+| `OpgewektAgent.HA.Inventory` | Which entities are reported to the platform (energy-related only) |
+| `OpgewektAgent.HA.Reading` | Home Assistant states to platform units (scale, invert); missing is never 0 |
 | `OpgewektAgent.Status`, `.Status.Page` | The status page through Home Assistant ingress (port 8099) |
 
 ## Releasing

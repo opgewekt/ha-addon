@@ -58,10 +58,22 @@ defmodule OpgewektAgent.Platform.SessionTest do
     assert [{:claim, %{"code" => "WXYZ-2345"}}] = stores(actions)
   end
 
-  test "being claimed forgets the claim code", %{session: session} do
+  test "being claimed forgets the claim code and sends the inventory", %{session: session} do
     {session, actions} = Session.handle(session, "claimed", %{"site_id" => "s1"})
     assert session.site_id == "s1"
     assert [{:claim, nil}] = stores(actions)
+    assert :send_inventory in actions
+  end
+
+  test "a claimed box sends its inventory on join and on request", %{session: session} do
+    {_session, actions} = Session.joined(session, %{"site_id" => "s1"}, @now)
+    assert :send_inventory in actions
+
+    {_session, actions} = Session.joined(session, %{"site_id" => nil}, @now)
+    refute :send_inventory in actions
+
+    {_session, actions} = Session.handle(session, "inventory_request", %{})
+    assert :send_inventory in actions
   end
 
   test "stores configs and plans and acknowledges them", %{session: session} do

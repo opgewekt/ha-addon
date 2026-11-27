@@ -198,8 +198,12 @@ defmodule OpgewektAgent.Platform.Link do
 
   @impl Slipstream
   def handle_connect(socket) do
-    session = socket.assigns.session
-    {:ok, join(socket, Session.topic(session), Session.join_params(session))}
+    session = %{socket.assigns.session | ha_version: OpgewektAgent.HA.version()}
+
+    {:ok,
+     socket
+     |> assign(:session, session)
+     |> join(Session.topic(session), Session.join_params(session))}
   end
 
   @impl Slipstream
@@ -283,7 +287,8 @@ defmodule OpgewektAgent.Platform.Link do
 
   @impl Slipstream
   def handle_info(:heartbeat, socket) do
-    session = socket.assigns.session
+    session = %{socket.assigns.session | ha_version: OpgewektAgent.HA.version()}
+    socket = assign(socket, :session, session)
 
     socket =
       socket
@@ -295,6 +300,14 @@ defmodule OpgewektAgent.Platform.Link do
   end
 
   def handle_info(:register, socket), do: {:noreply, register(socket)}
+
+  # Home Assistant's states arrived, or its inventory changed
+  def handle_info({:home_assistant, event}, socket)
+      when event in [:ha_ready, :inventory_changed] do
+    if socket.assigns.session && joined?(socket, Session.topic(socket.assigns.session)),
+      do: {:noreply, perform(socket, [:send_inventory])},
+      else: {:noreply, socket}
+  end
 
   def handle_info(:rejoin, socket) do
     session = socket.assigns.session
@@ -342,6 +355,23 @@ defmodule OpgewektAgent.Platform.Link do
   defp perform_one({:log, level, text}, socket) do
     Logger.log(level, text)
     socket
+  end
+
+  defp perform_one(:send_inventory, socket) do
+    case socket.assigns.session do
+      %Session{site_id: site_id} when is_binary(site_id) ->
+        case OpgewektAgent.HA.inventory() do
+          %{hash: hash, entities: entities} ->
+            perform_one({:push, "inventory", %{"hash" => hash, "entities" => entities}}, socket)
+
+          nil ->
+            # Sent once Home Assistant's states arrive (:ha_ready)
+            socket
+        end
+
+      _ ->
+        socket
+    end
   end
 
   defp perform_one(:reregister, socket), do: reregister(socket)
