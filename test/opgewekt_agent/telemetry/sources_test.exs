@@ -54,6 +54,49 @@ defmodule OpgewektAgent.Telemetry.SourcesTest do
     assert length(Sources.due(sources, minute + 10)) == 2
   end
 
+  test "live readings: power and soc with the device's kind, nothing missing" do
+    config =
+      put_in(@config, ["payload", "assets"], [
+        %{
+          "id" => "p1",
+          "kind" => "grid_meter",
+          "entities" => %{
+            "power" => %{"entity_id" => "sensor.p1_power", "direction" => "read"},
+            "energy_import_total" => %{"entity_id" => "sensor.p1_import", "direction" => "read"}
+          }
+        },
+        %{
+          "id" => "pv",
+          "kind" => "pv",
+          "entities" => %{
+            "power" => %{"entity_id" => "sensor.pv", "direction" => "read", "scale" => 1000.0}
+          }
+        },
+        %{
+          "id" => "bat",
+          "kind" => "battery",
+          "entities" => %{"soc" => %{"entity_id" => "sensor.soc", "direction" => "read"}}
+        }
+      ])
+
+    states = %{
+      "sensor.p1_power" => %{"state" => "-512"},
+      "sensor.p1_import" => %{"state" => "33478.09"},
+      "sensor.pv" => %{"state" => "2.38"},
+      "sensor.soc" => %{"state" => "unavailable"}
+    }
+
+    assert Sources.live(Sources.from_config(config), &states[&1]) == [
+             %{
+               "asset_id" => "p1",
+               "kind" => "grid_meter",
+               "metric" => "power",
+               "value" => -512.0
+             },
+             %{"asset_id" => "pv", "kind" => "pv", "metric" => "power", "value" => 2380.0}
+           ]
+  end
+
   test "reads converted values; missing states give no sample" do
     states = %{
       "sensor.p1_power" => %{"state" => "250"},

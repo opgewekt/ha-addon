@@ -14,6 +14,8 @@ defmodule OpgewektAgent.Platform.Session do
     * `{:log, level, text}` - log a line
     * `:send_inventory` - send Home Assistant's inventory, if it has one
     * `:deliver` - send buffered telemetry and events (the box is linked)
+    * `{:live, interval_ms, duration_ms}` - send live readings every
+      `interval_ms` for the next `duration_ms`
     * `{:run_reading_test, run}` - run a read-only commissioning test
       (`OpgewektAgent.Commissioning`) and report it with `test_finished/2`
     * `{:cancel_test, test_id}` - stop a running test
@@ -45,6 +47,7 @@ defmodule OpgewektAgent.Platform.Session do
           | {:log, :info | :warning | :error, String.t()}
           | :send_inventory
           | :deliver
+          | {:live, pos_integer(), pos_integer()}
           | {:run_reading_test, map()}
           | {:cancel_test, String.t()}
           | :reregister
@@ -227,6 +230,13 @@ defmodule OpgewektAgent.Platform.Session do
      [{:cancel_test, test_id}, {:log, :info, "Commissioning test cancelled"}]}
   end
 
+  # Someone watches the installation in the portal
+  def handle(session, "live_request", payload) do
+    interval_s = clamp(payload["interval_s"], 1, 10, 2)
+    seconds = clamp(payload["seconds"], 1, 300, 60)
+    {session, [{:live, interval_s * 1_000, seconds * 1_000}]}
+  end
+
   def handle(session, "inventory_request", _payload),
     do: {session, [{:log, :info, "Inventory requested"}, :send_inventory]}
 
@@ -235,6 +245,9 @@ defmodule OpgewektAgent.Platform.Session do
 
   def handle(session, event, _payload),
     do: {session, [{:log, :warning, "Ignoring unknown message #{event}"}]}
+
+  defp clamp(value, min, max, _default) when is_integer(value), do: value |> max(min) |> min(max)
+  defp clamp(_value, _min, _max, default), do: default
 
   @doc """
   A reading test finished: reports it, and remembers the outcome (the last

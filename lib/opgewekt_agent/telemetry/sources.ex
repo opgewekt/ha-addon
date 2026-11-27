@@ -20,6 +20,7 @@ defmodule OpgewektAgent.Telemetry.Sources do
   @type source :: %{
           asset_id: String.t(),
           asset: String.t(),
+          kind: String.t() | nil,
           metric: String.t(),
           entity_id: String.t(),
           mapping: map(),
@@ -36,6 +37,7 @@ defmodule OpgewektAgent.Telemetry.Sources do
       %{
         asset_id: asset_id,
         asset: asset["name"] || asset["kind"] || asset_id,
+        kind: asset["kind"],
         metric: role,
         entity_id: entity_id,
         mapping: mapping,
@@ -49,6 +51,21 @@ defmodule OpgewektAgent.Telemetry.Sources do
   defp rate(role) when role in @every_10_s, do: 10
   defp rate(role) when role in @every_60_s, do: 60
   defp rate(_role), do: nil
+
+  @doc """
+  The current values for a `live` message (box protocol 4.6): the power
+  roles and state of charge of the sources, converted, with the device's
+  kind. Missing values are left out.
+  """
+  @spec live([source()], (String.t() -> map() | nil)) :: [map()]
+  def live(sources, state_fun) do
+    for %{metric: metric, kind: kind} = source <- sources,
+        is_binary(kind) and (metric == "soc" or String.starts_with?(metric, "power")),
+        state = state_fun.(source.entity_id),
+        {:ok, value} <- [Reading.value(state && state["state"], source.mapping)] do
+      %{"asset_id" => source.asset_id, "kind" => kind, "metric" => metric, "value" => value}
+    end
+  end
 
   @doc "The slot (whole Unix seconds, a multiple of 10) closest to `now`."
   @spec slot(DateTime.t()) :: integer()
