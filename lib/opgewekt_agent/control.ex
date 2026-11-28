@@ -25,7 +25,7 @@ defmodule OpgewektAgent.Control do
   require Logger
 
   alias OpgewektAgent.{Events, Status, Store}
-  alias OpgewektAgent.Control.{Budget, Decision}
+  alias OpgewektAgent.Control.{Budget, Decision, Ev}
   alias OpgewektAgent.Telemetry.Sources
 
   @tick_ms 10_000
@@ -36,7 +36,8 @@ defmodule OpgewektAgent.Control do
   @doc """
   Options: `:control` (`off`, `dry_run`, `on`), and for tests `:store`,
   `:events`, `:status`, `:state_fun`, `:available_fun`, `:activate`,
-  `:clock` (a function returning now), `:auto` and `:name`.
+  `:set_number`, `:switch`, `:clock` (a function returning now), `:auto`
+  and `:name`.
   """
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
@@ -67,6 +68,9 @@ defmodule OpgewektAgent.Control do
       state_fun: Keyword.get(opts, :state_fun, &OpgewektAgent.HA.state/1),
       available_fun: Keyword.get(opts, :available_fun, &OpgewektAgent.HA.available?/0),
       activate: Keyword.get(opts, :activate, &OpgewektAgent.HA.activate/1),
+      set_number: Keyword.get(opts, :set_number, &OpgewektAgent.HA.set_number/2),
+      switch: Keyword.get(opts, :switch, &OpgewektAgent.HA.switch/2),
+      ev: %Ev{},
       now_fun: now_fun,
       budget: Budget.new(now),
       # The mode the box set (nil: it hasn't touched the battery)
@@ -121,11 +125,24 @@ defmodule OpgewektAgent.Control do
   defp cycle(state) do
     now = state.now_fun.()
     config = Store.get(state.store, :config)
+    state = battery_cycle(state, config, now)
+    ev_cycle(state, config, now)
+  end
 
+  defp battery_cycle(state, config, now) do
     case battery(config) do
       nil ->
-        # Nothing to control: no battery that passed its mode test
-        %{state | edge_mode: nil, decision: nil}
+        # No battery that passed its mode test; the quarter hour's budget
+        # is still tracked for the car
+        grid_w = grid_reading(config, state)
+
+        %{
+          state
+          | edge_mode: nil,
+            decision: nil,
+            budget: Budget.add(state.budget, grid_w, now),
+            last_grid_w: grid_w
+        }
 
       battery ->
         readings = read(config, battery, state)
@@ -176,6 +193,135 @@ defmodule OpgewektAgent.Control do
   end
 
   defp battery(_config), do: nil
+
+  defp grid_reading(config, state) do
+    if state.available_fun.() do
+      config |> Sources.from_config() |> value({:kind, "grid_meter"}, "power", state)
+    end
+  end
+
+  ## The car
+
+  # The controllable charger: active, ev_current_limit passed, a current
+  # limit mapped
+  defp charger(%{"payload" => %{"assets" => assets}}) when is_list(assets) do
+    Enum.find(assets, fn asset ->
+      asset["kind"] == "ev_charger" and "ev_current_limit" in (asset["passed_tests"] || []) and
+        is_map(get_in(asset, ["entities", "current_limit"]))
+    end)
+  end
+
+  defp charger(_config), do: nil
+
+  defp ev_cycle(state, config, now) do
+    case {charger(config), state.available_fun.()} do
+      {%{} = charger, true} ->
+        entities = charger["entities"]
+        specs = charger["specs"] || %{}
+        plan = Store.get(state.store, :plan)
+
+        input = %{
+          now: now,
+          status: entity_state(state, entities["status"]),
+          setpoint_a: entity_number(state, entities["current_limit"]),
+          actual_a: entity_number(state, entities["current"]),
+          plan: ev_targets(current_slot(plan, now)),
+          upcoming:
+            for(s <- [900, 1800], do: ev_targets(current_slot(plan, DateTime.add(now, s)))),
+          min_a: specs["min_current_a"] || 6,
+          max_a: specs["max_current_a"] || 16,
+          phases: specs["phases"] || 3,
+          has_switch: is_map(entities["charge_switch"]),
+          cap_w: get_in(config, ["payload", "safety", "max_grid_import_w"]),
+          used_wh: state.budget.used_wh,
+          remaining_h: Budget.remaining_h(state.budget, now),
+          grid_w: state.last_grid_w
+        }
+
+        {ev, actions} = Ev.decide(state.ev, input)
+        state = %{state | ev: ev}
+
+        Enum.reduce(actions, state, &ev_action(&2, &1, entities, input))
+        |> ev_status(input, ev)
+
+      _ ->
+        state
+    end
+  end
+
+  defp ev_targets(%{"ev" => ev}) when is_map(ev), do: ev
+  defp ev_targets(_slot), do: nil
+
+  defp entity_state(state, %{"entity_id" => entity_id}) do
+    case state.state_fun.(entity_id) do
+      %{"state" => value} -> value
+      _ -> nil
+    end
+  end
+
+  defp entity_state(_state, _mapping), do: nil
+
+  defp entity_number(state, mapping) do
+    with value when is_binary(value) <- entity_state(state, mapping),
+         {number, _} <- Float.parse(value) do
+      number
+    else
+      _ -> nil
+    end
+  end
+
+  defp ev_action(%{control: "off"} = state, _action, _entities, _input), do: state
+
+  defp ev_action(%{control: "dry_run"} = state, action, _entities, _input) do
+    Logger.info("dry_run: would #{describe(action)}")
+    state
+  end
+
+  defp ev_action(state, {:set_current, amps} = action, entities, _input) do
+    case state.set_number.(entities["current_limit"]["entity_id"], amps) do
+      :ok -> Logger.info("Car: #{describe(action)}")
+      {:error, reason} -> Logger.error("Can't set the car's current: #{inspect(reason)}")
+    end
+
+    state
+  end
+
+  defp ev_action(state, action, entities, _input) when action in [:start, :stop] do
+    on? = action == :start
+
+    case state.switch.(entities["charge_switch"]["entity_id"], on?) do
+      :ok ->
+        Logger.info("Car: #{describe(action)}")
+        record(state, if(on?, do: "ev_session_started", else: "ev_session_stopped"), %{}, "info")
+
+      {:error, reason} ->
+        Logger.error("Can't #{describe(action)}: #{inspect(reason)}")
+    end
+
+    state
+  end
+
+  defp describe({:set_current, amps}), do: "set the car's current to #{amps} A"
+  defp describe(:start), do: "start charging the car"
+  defp describe(:stop), do: "stop charging the car"
+
+  defp ev_status(state, input, ev) do
+    session =
+      case ev.session do
+        %{by_box: true} -> "box session"
+        %{by_box: false} -> "started by hand"
+        nil -> "no session"
+      end
+
+    status(state, %{
+      ev: "#{input.status || "unknown"} · #{session} · limit #{format_a(input.setpoint_a)}"
+    })
+
+    state
+  end
+
+  defp format_a(nil), do: "?"
+  defp format_a(amps), do: "#{round(amps)} A"
 
   defp read(config, battery, state) do
     sources = Sources.from_config(config)

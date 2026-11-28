@@ -27,7 +27,7 @@ defmodule OpgewektAgent.Platform.Session do
   reports `edge_mode` `unknown`, acknowledges configs and plans once they
   are stored and runs the read-only commissioning tests. Tests that write
   fail with reason `control_off` unless the `control` option is `on`; then
-  the box runs `battery_modes` and answers the types it can't run yet with
+  the box runs `battery_modes` and `ev_current_limit` and answers the types it can't run yet with
   `not_supported`.
   """
 
@@ -62,7 +62,7 @@ defmodule OpgewektAgent.Platform.Session do
   @protocol 1
 
   # Tests that write, and that this box can run
-  @writing_tests ~w(battery_modes)
+  @writing_tests ~w(battery_modes ev_current_limit)
 
   # Renew the claim code when it expires within this many seconds
   @claim_renew_margin 3_600

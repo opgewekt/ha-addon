@@ -56,6 +56,13 @@ and gives the battery back to the inverter when there is no plan or the
 readings stop. The panel shows what it is doing; `dry_run` shows the same
 without changing anything.
 
+The car charges in one continuous session per charging window from the
+Opgewekt portal's schedule: the add-on starts it once and stops it once,
+and in between only changes the charging current (lower when a quarter
+hour would go over the maximum, never below the minimum; the battery
+covers the rest). A session you start yourself is never stopped, only
+kept under the maximum.
+
 A battery is controlled through a few Home Assistant scripts
 (`script.opgewekt_battery_*`) that Opgewekt provides for your inverter.
 After a test, a cancelled test or a restart, the add-on always puts the

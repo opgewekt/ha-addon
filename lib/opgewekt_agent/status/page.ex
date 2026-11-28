@@ -123,7 +123,7 @@ defmodule OpgewektAgent.Status.Page do
           <dt>Plan</dt><dd>#{version(status.plan_version)}#{until(status.plan_expires_at)}</dd>
           <dt>Telemetry</dt><dd>#{telemetry(status)}</dd>
           <dt>Control</dt><dd>#{escape(status.control)}#{control_detail(status)}</dd>
-          <dt>Box</dt><dd>#{escape(status.hardware_id || "–")}</dd>
+          #{car_row(status)}<dt>Box</dt><dd>#{escape(status.hardware_id || "–")}</dd>
           <dt>Agent</dt><dd>#{escape(OpgewektAgent.version())}</dd>
         </dl>
       </div>
@@ -204,6 +204,9 @@ defmodule OpgewektAgent.Status.Page do
   end
 
   defp control_detail(_status), do: ""
+
+  defp car_row(%{ev: ev}) when is_binary(ev), do: "<dt>Car</dt><dd>#{escape(ev)}</dd>\n          "
+  defp car_row(_status), do: ""
 
   defp telemetry(status) do
     waiting = status[:telemetry_waiting] || 0

@@ -92,6 +92,23 @@ defmodule OpgewektAgent.HA do
 
   def activate(entity_id), do: {:error, {:not_activatable, entity_id}}
 
+  @doc "Sets a `number` or `input_number` entity."
+  @spec set_number(String.t(), number()) :: :ok | {:error, term()}
+  def set_number(entity_id, value) do
+    domain = entity_id |> String.split(".", parts: 2) |> hd()
+
+    if domain in ["number", "input_number"],
+      do: call_service(domain, "set_value", %{"entity_id" => entity_id}, %{"value" => value}),
+      else: {:error, {:not_a_number, entity_id}}
+  end
+
+  @doc "Turns a switch-like entity on or off."
+  @spec switch(String.t(), boolean()) :: :ok | {:error, term()}
+  def switch(entity_id, on?) do
+    domain = entity_id |> String.split(".", parts: 2) |> hd()
+    call_service(domain, if(on?, do: "turn_on", else: "turn_off"), %{"entity_id" => entity_id})
+  end
+
   @doc "The Home Assistant version, or nil."
   def version do
     GenServer.call(__MODULE__, :version)
