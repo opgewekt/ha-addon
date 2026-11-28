@@ -190,4 +190,77 @@ defmodule OpgewektAgent.ControlTest do
     assert %{mode: "normal", edge_mode: :safe_stop} = Control.tick(control)
     assert_received {:activated, "script.normal"}
   end
+
+  describe "the car" do
+    defp ev_config do
+      put_in(config(), ["payload", "assets"], [
+        hd(config()["payload"]["assets"]),
+        %{
+          "id" => "ev",
+          "kind" => "ev_charger",
+          "passed_tests" => ["ev_current_limit"],
+          "specs" => %{"min_current_a" => 5, "max_current_a" => 16, "phases" => 3},
+          "entities" => %{
+            "status" => %{"entity_id" => "sensor.car_status", "direction" => "read"},
+            "current" => %{"entity_id" => "sensor.car_current", "direction" => "read"},
+            "current_limit" => %{"entity_id" => "number.car_limit", "direction" => "write"},
+            "charge_switch" => %{"entity_id" => "switch.car_charge", "direction" => "write"}
+          }
+        }
+      ])
+    end
+
+    defp ev_plan do
+      slots =
+        for q <- 0..3 do
+          %{
+            "t" => @t0 |> DateTime.add(q * 900) |> DateTime.to_iso8601(),
+            "ev" => %{"mode" => "charge", "max_current_a" => 16.0, "phases" => 3}
+          }
+        end
+
+      %{"version" => 8, "expires_at" => "2026-11-28T13:00:00Z", "slots" => slots}
+    end
+
+    test "starts the car once, at a current that fits, with control on", %{tmp_dir: dir} = c do
+      :ok = Store.put(c.store, :config, ev_config())
+      :ok = Store.put(c.store, :plan, ev_plan())
+      test_pid = self()
+
+      car_state = fn
+        "sensor.p1" -> %{"state" => "1200"}
+        "sensor.car_status" -> %{"state" => "stopped"}
+        "number.car_limit" -> %{"state" => "16"}
+        "sensor.car_current" -> %{"state" => "0"}
+        _ -> nil
+      end
+
+      control =
+        start_supervised!(
+          {Control,
+           control: "on",
+           store: c.store,
+           events: nil,
+           status: nil,
+           state_fun: car_state,
+           available_fun: fn -> true end,
+           activate: fn _ -> :ok end,
+           set_number: fn entity, value -> send(test_pid, {:set_number, entity, value}) && :ok end,
+           switch: fn entity, on? -> send(test_pid, {:switch, entity, on?}) && :ok end,
+           clock: fn -> @t0 end,
+           auto: false,
+           name: nil},
+          id: make_ref()
+        )
+
+      _ = dir
+      Control.tick(control)
+      # 4 kW cap, 1.2 kW house: the minimum, then the switch
+      assert_received {:set_number, "number.car_limit", 5}
+      assert_received {:switch, "switch.car_charge", true}
+
+      Control.tick(control)
+      refute_received {:switch, _, _}
+    end
+  end
 end

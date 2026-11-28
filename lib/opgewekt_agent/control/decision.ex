@@ -11,7 +11,11 @@ defmodule OpgewektAgent.Control.Decision do
   3. **following_plan**: the slot's battery targets give the wanted mode:
      grid charging allowed and under the slot's target charge: `charge`;
      no discharging planned (`max_discharge_w` 0): `hold_discharge`;
-     else `normal`.
+     less discharging planned than the house would take in `normal`
+     (where the inverter covers everything): `hold_discharge`, and the
+     peak guard below releases the battery just long enough per quarter
+     hour to stay under the cap, which averages to the planned
+     discharge; else `normal`.
   4. **Minimum charge** (`min_soc_pct`): at or under it, a discharging mode
      becomes `hold_discharge`, whatever else happens.
   5. **Peak guard** (`max_grid_import_w`): the capacity tariff bills the
@@ -41,6 +45,10 @@ defmodule OpgewektAgent.Control.Decision do
 
   alias OpgewektAgent.Control.Budget
 
+  # Normal must deliver this much more than planned before the box holds
+  # the battery and lets the peak guard release it per quarter hour
+  @partial_margin_w 300
+
   @fallbacks %{
     "charge" => ["hold_discharge", "normal"],
     "discharge" => ["hold_charge", "normal"],
@@ -63,7 +71,7 @@ defmodule OpgewektAgent.Control.Decision do
     %{mode: mode, edge_mode: :following_plan, reason: reason}
   end
 
-  defp wanted(%{slot: slot, soc: soc}) do
+  defp wanted(%{slot: slot, soc: soc} = input) do
     battery = slot["battery"] || %{}
     target = battery["soc_target_pct"]
 
@@ -73,6 +81,12 @@ defmodule OpgewektAgent.Control.Decision do
 
       battery["max_discharge_w"] == 0 or battery["max_discharge_w"] == 0.0 ->
         {"hold_discharge", "plan"}
+
+      # Partial discharge (e.g. covering only what the car pushes over the
+      # cap): normal would empty the battery into the whole house
+      is_number(battery["max_discharge_w"]) and
+          max(input.idle_grid_w, 0) - battery["max_discharge_w"] > @partial_margin_w ->
+        {"hold_discharge", "plan_partial"}
 
       true ->
         {"normal", "plan"}

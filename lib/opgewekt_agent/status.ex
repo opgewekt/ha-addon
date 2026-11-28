@@ -25,7 +25,8 @@ defmodule OpgewektAgent.Status do
     battery_mode: nil,
     battery_reason: nil,
     quarter_import_wh: nil,
-    quarter_limit_wh: nil
+    quarter_limit_wh: nil,
+    ev: nil
   }
 
   def start_link(opts),

@@ -78,6 +78,7 @@ defmodule OpgewektAgent.Platform.Link do
         live_interval: 2_000,
         live_timer: nil,
         activate: Keyword.get(opts, :activate, &OpgewektAgent.HA.activate/1),
+        set_number: Keyword.get(opts, :set_number, &OpgewektAgent.HA.set_number/2),
         task_supervisor: Keyword.get(opts, :task_supervisor, OpgewektAgent.TaskSupervisor),
         mode_test: Keyword.get(opts, :mode_test, []),
         control_server: Keyword.get(opts, :control_server, OpgewektAgent.Control)
@@ -95,7 +96,7 @@ defmodule OpgewektAgent.Platform.Link do
       end
 
     status(socket, %{hardware_id: hardware_id, control: socket.assigns.options.control})
-    socket = socket |> assign(:hardware_id, hardware_id) |> restore_battery()
+    socket = socket |> assign(:hardware_id, hardware_id) |> restore_device()
 
     case Store.get(socket.assigns.store, :credentials) do
       %{"token" => _} = credentials -> {:noreply, connect_with(socket, credentials)}
@@ -397,7 +398,7 @@ defmodule OpgewektAgent.Platform.Link do
   # Home Assistant's states arrived, or its inventory changed
   def handle_info({:home_assistant, event}, socket)
       when event in [:ha_ready, :inventory_changed] do
-    socket = if event == :ha_ready, do: restore_battery(socket), else: socket
+    socket = if event == :ha_ready, do: restore_device(socket), else: socket
 
     if socket.assigns.session && joined?(socket, Session.topic(socket.assigns.session)),
       do: {:noreply, perform(socket, [:send_inventory])},
@@ -410,7 +411,7 @@ defmodule OpgewektAgent.Platform.Link do
       {test_id, _test} ->
         Process.demonitor(ref, [:flush])
         # The test ended in normal already; once more, and forget the restore
-        socket = restore_battery(socket)
+        socket = restore_device(socket)
         {:noreply, finish_mode_test(socket, test_id, status, result)}
 
       nil ->
@@ -423,7 +424,7 @@ defmodule OpgewektAgent.Platform.Link do
     case find_mode_test(socket, ref) do
       {test_id, test} ->
         Logger.error("Battery mode test crashed: #{inspect(reason)}")
-        socket = activate_normal(socket, test.normal)
+        socket = put_back(socket, test.restore)
         {:noreply, finish_mode_test(socket, test_id, "failed", %{"reason" => "crashed"})}
 
       nil ->
@@ -539,20 +540,37 @@ defmodule OpgewektAgent.Platform.Link do
   end
 
   defp perform_one({:run_mode_test, %{"test_id" => test_id} = run}, socket) do
-    alias OpgewektAgent.Commissioning.BatteryModes
+    alias OpgewektAgent.Commissioning.{BatteryModes, EvCurrentLimit}
 
-    case BatteryModes.prepare(run) do
-      {:ok, normal, _modes} ->
-        # If the box restarts mid-test, normal is run again on start
-        :ok = Store.put(socket.assigns.store, :restore, %{"entity_id" => normal})
+    # What puts the device back: the battery's normal mode, or the car's
+    # current as it is now
+    prepared =
+      case run["test_type"] do
+        "ev_current_limit" ->
+          with {:ok, entity} <- EvCurrentLimit.prepare(run) do
+            case number_state(socket, entity) do
+              nil -> {:error, "no_current_limit"}
+              value -> {:ok, EvCurrentLimit, %{"entity_id" => entity, "value" => round(value)}}
+            end
+          end
+
+        _ ->
+          with {:ok, normal, _modes} <- BatteryModes.prepare(run),
+               do: {:ok, BatteryModes, %{"entity_id" => normal}}
+      end
+
+    case prepared do
+      {:ok, runner, restore} ->
+        # If the box restarts mid-test, the device is put back on start
+        :ok = Store.put(socket.assigns.store, :restore, restore)
         opts = mode_test_opts(socket, run)
 
         task =
           Task.Supervisor.async_nolink(socket.assigns.task_supervisor, fn ->
-            BatteryModes.run(run, opts)
+            runner.run(run, opts)
           end)
 
-        tests = Map.put(socket.assigns.tests, test_id, %{task: task, normal: normal})
+        tests = Map.put(socket.assigns.tests, test_id, %{task: task, restore: restore})
         assign(socket, :tests, tests)
 
       {:error, reason} ->
@@ -563,9 +581,9 @@ defmodule OpgewektAgent.Platform.Link do
   defp perform_one({:cancel_test, test_id}, socket) do
     socket =
       case socket.assigns.tests[test_id] do
-        %{task: task, normal: normal} ->
+        %{task: task, restore: restore} ->
           Task.shutdown(task, :brutal_kill)
-          activate_normal(socket, normal)
+          put_back(socket, restore)
 
         _ ->
           socket
@@ -594,6 +612,15 @@ defmodule OpgewektAgent.Platform.Link do
 
   defp perform_one(:reregister, socket), do: reregister(socket)
 
+  defp number_state(socket, entity_id) do
+    with %{"state" => value} <- socket.assigns.state_fun.(entity_id),
+         {number, _} <- Float.parse(value) do
+      number
+    else
+      _ -> nil
+    end
+  end
+
   ## Battery modes
 
   defp mode_test_opts(socket, run) do
@@ -613,6 +640,8 @@ defmodule OpgewektAgent.Platform.Link do
     Keyword.merge(
       [
         activate: socket.assigns.activate,
+        set_number: socket.assigns.set_number,
+        state_fun: state_fun,
         power: reading.("power"),
         soc: reading.("soc"),
         sleep: &Process.sleep/1,
@@ -636,25 +665,32 @@ defmodule OpgewektAgent.Platform.Link do
     socket |> assign(:session, session) |> perform(actions)
   end
 
-  # Runs the battery's normal mode now; remembers it for after a restart
-  # until it worked
-  defp activate_normal(socket, entity_id) do
-    :ok = Store.put(socket.assigns.store, :restore, %{"entity_id" => entity_id})
-    restore_battery(socket)
+  # Puts the device back now; remembers it for after a restart until it
+  # worked
+  defp put_back(socket, restore) do
+    :ok = Store.put(socket.assigns.store, :restore, restore)
+    restore_device(socket)
   end
 
-  # A mode test was interrupted (crash, restart, cancel): give the battery
-  # back to the inverter as soon as Home Assistant can take it
-  defp restore_battery(socket) do
-    with %{"entity_id" => entity_id} <- Store.get(socket.assigns.store, :restore),
+  # A test was interrupted (crash, restart, cancel): the battery back to
+  # its normal mode, or the car's current back to what it was, as soon as
+  # Home Assistant can take it
+  defp restore_device(socket) do
+    with %{"entity_id" => entity_id} = restore <- Store.get(socket.assigns.store, :restore),
          true <- socket.assigns.available_fun.() do
-      case socket.assigns.activate.(entity_id) do
+      result =
+        case restore do
+          %{"value" => value} -> socket.assigns.set_number.(entity_id, value)
+          _ -> socket.assigns.activate.(entity_id)
+        end
+
+      case result do
         :ok ->
-          Logger.info("Battery back in normal mode (#{entity_id})")
+          Logger.info("#{entity_id} put back after a test")
           :ok = Store.put(socket.assigns.store, :restore, nil)
 
         {:error, reason} ->
-          Logger.error("Can't put the battery back in normal mode: #{inspect(reason)}")
+          Logger.error("Can't put #{entity_id} back after a test: #{inspect(reason)}")
       end
     end
 

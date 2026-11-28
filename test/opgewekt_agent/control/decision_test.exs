@@ -47,6 +47,30 @@ defmodule OpgewektAgent.Control.DecisionTest do
     assert %{mode: "normal", reason: "plan"} = Decision.decide(input([]))
   end
 
+  test "a partial discharge holds the battery and lets the peak guard release it" do
+    # House and car 4.65 kW; the plan wants the battery to deliver 650 W
+    partial = slot(%{"max_discharge_w" => 650.0})
+
+    assert %{mode: "hold_discharge", reason: "plan_partial"} =
+             Decision.decide(input(slot: partial, idle_grid_w: 3_800.0))
+
+    # The quarter hour can't take 4.65 kW for the rest of it: released
+    assert %{mode: "normal", reason: "peak_guard"} =
+             Decision.decide(input(slot: partial, idle_grid_w: 4_650.0))
+
+    # Late in the quarter it fits again: back to hold
+    assert %{mode: "hold_discharge"} =
+             Decision.decide(
+               input(slot: partial, idle_grid_w: 4_650.0, used_wh: 700.0, remaining_h: 0.05)
+             )
+
+    # The plan wants (about) all the house takes: plain normal
+    assert %{mode: "normal", reason: "plan"} =
+             Decision.decide(
+               input(slot: slot(%{"max_discharge_w" => 1_500.0}), idle_grid_w: 1_600.0)
+             )
+  end
+
   test "no plan or missing readings: normal" do
     assert %{mode: "normal", edge_mode: :fallback, reason: "no_plan"} =
              Decision.decide(input(slot: nil))
