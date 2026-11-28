@@ -563,6 +563,8 @@ defmodule OpgewektAgent.Platform.Link do
       {:ok, runner, restore} ->
         # If the box restarts mid-test, the device is put back on start
         :ok = Store.put(socket.assigns.store, :restore, restore)
+        asset_id = run["asset_id"] || get_in(run, ["asset", "id"])
+        control(socket, :pause, asset_id)
         opts = mode_test_opts(socket, run)
 
         task =
@@ -570,7 +572,13 @@ defmodule OpgewektAgent.Platform.Link do
             runner.run(run, opts)
           end)
 
-        tests = Map.put(socket.assigns.tests, test_id, %{task: task, restore: restore})
+        tests =
+          Map.put(socket.assigns.tests, test_id, %{
+            task: task,
+            restore: restore,
+            asset_id: asset_id
+          })
+
         assign(socket, :tests, tests)
 
       {:error, reason} ->
@@ -581,9 +589,11 @@ defmodule OpgewektAgent.Platform.Link do
   defp perform_one({:cancel_test, test_id}, socket) do
     socket =
       case socket.assigns.tests[test_id] do
-        %{task: task, restore: restore} ->
+        %{task: task, restore: restore} = test ->
           Task.shutdown(task, :brutal_kill)
-          put_back(socket, restore)
+          socket = put_back(socket, restore)
+          control(socket, :resume, test[:asset_id])
+          socket
 
         _ ->
           socket
@@ -658,7 +668,28 @@ defmodule OpgewektAgent.Platform.Link do
     end)
   end
 
+  # Tells the control loop to leave a device alone during its test, or to
+  # take it back
+  defp control(socket, action, asset_id) when is_binary(asset_id) do
+    case socket.assigns.control_server do
+      nil ->
+        :ok
+
+      server ->
+        if GenServer.whereis(server), do: apply(OpgewektAgent.Control, action, [server, asset_id])
+    end
+
+    :ok
+  end
+
+  defp control(_socket, _action, _asset_id), do: :ok
+
   defp finish_mode_test(socket, test_id, status, result) do
+    case socket.assigns.tests[test_id] do
+      %{asset_id: asset_id} -> control(socket, :resume, asset_id)
+      _ -> :ok
+    end
+
     socket = assign(socket, :tests, Map.delete(socket.assigns.tests, test_id))
     result = %{"test_id" => test_id, "status" => status, "result" => result}
     {session, actions} = Session.test_finished(socket.assigns.session, result)

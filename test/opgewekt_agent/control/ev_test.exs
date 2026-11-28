@@ -103,6 +103,22 @@ defmodule OpgewektAgent.Control.EvTest do
     assert actions == [{:set_current, 12}]
   end
 
+  test "room left in the quarter hour (the battery covered its start) isn't for the car" do
+    ev = %Ev{session: %{by_box: true, limit_a: 16}}
+
+    # 6 minutes left, nothing imported yet: the quarter would allow 6.4 kW,
+    # the cap only 3.84 kW; the house uses 1.2 kW, so the minimum
+    charging = [
+      status: "charging",
+      setpoint_a: 5.0,
+      actual_a: 5.0,
+      grid_w: 4_650,
+      remaining_h: 0.1
+    ]
+
+    assert {_ev, []} = Ev.decide(ev, input(charging))
+  end
+
   test "nothing without a plan to charge, a plugged car or a switch" do
     assert {_ev, []} = Ev.decide(%Ev{}, input(plan: nil))
     assert {_ev, []} = Ev.decide(%Ev{}, input(status: "disconnected"))

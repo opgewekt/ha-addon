@@ -43,6 +43,15 @@ defmodule OpgewektAgent.Control do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
   end
 
+  @doc """
+  Leaves an asset alone while a commissioning test runs on it (brief
+  section 5); `resume/2` takes it back.
+  """
+  def pause(server \\ __MODULE__, asset_id), do: GenServer.cast(server, {:pause, asset_id})
+
+  @doc "Takes an asset back after its test; it starts again from normal."
+  def resume(server \\ __MODULE__, asset_id), do: GenServer.cast(server, {:resume, asset_id})
+
   @doc "Runs one control cycle now (tests; the loop runs every 10 s)."
   def tick(server \\ __MODULE__), do: GenServer.call(server, :tick)
 
@@ -72,6 +81,8 @@ defmodule OpgewektAgent.Control do
       switch: Keyword.get(opts, :switch, &OpgewektAgent.HA.switch/2),
       ev: %Ev{},
       stability: %Stability{},
+      # Assets under a commissioning test: left alone
+      paused: MapSet.new(),
       # What the grid would carry with the battery idle (careful estimate)
       idle_estimate: nil,
       now_fun: now_fun,
@@ -103,6 +114,26 @@ defmodule OpgewektAgent.Control do
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  @impl true
+  def handle_cast({:pause, asset_id}, state) do
+    Logger.info("Control leaves #{asset_id} alone during its test")
+    {:noreply, %{state | paused: MapSet.put(state.paused, asset_id)}}
+  end
+
+  # After a test the device is back in its normal state (the battery in
+  # normal, the car's current as before): start from there
+  def handle_cast({:resume, asset_id}, state) do
+    state = %{
+      state
+      | paused: MapSet.delete(state.paused, asset_id),
+        applied: if(state.applied, do: "normal"),
+        stability: %Stability{},
+        ev: %{state.ev | last_write_at: state.now_fun.()}
+    }
+
+    {:noreply, state}
+  end
 
   @impl true
   def handle_call(:tick, _from, state) do
@@ -179,10 +210,12 @@ defmodule OpgewektAgent.Control do
             now
           )
 
-        %{state | stability: stability}
+        paused? = battery.asset["id"] in state.paused
+
+        %{state | stability: if(paused?, do: state.stability, else: stability)}
         |> edge_events(decision)
         |> guard_event(decision, input)
-        |> apply_mode(decision, battery, now)
+        |> then(&if(paused?, do: &1, else: apply_mode(&1, decision, battery, now)))
         |> Map.put(:decision, decision)
         |> report(decision, input)
     end
@@ -228,7 +261,15 @@ defmodule OpgewektAgent.Control do
   defp charger(_config), do: nil
 
   defp ev_cycle(state, config, now) do
-    case {charger(config), state.available_fun.()} do
+    charger = charger(config)
+
+    if charger && charger["id"] in state.paused,
+      do: state,
+      else: ev_cycle(state, config, charger, now)
+  end
+
+  defp ev_cycle(state, config, charger, now) do
+    case {charger, state.available_fun.()} do
       {%{} = charger, true} ->
         entities = charger["entities"]
         specs = charger["specs"] || %{}

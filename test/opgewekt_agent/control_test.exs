@@ -137,6 +137,20 @@ defmodule OpgewektAgent.ControlTest do
              c.kinds.()
   end
 
+  test "leaves a device alone while its test runs, and takes it back after", c do
+    :ok = Store.put(c.store, :config, config())
+    :ok = Store.put(c.store, :plan, plan())
+    control = c.start.("on")
+
+    Control.pause(control, "bat")
+    Control.tick(control)
+    refute_received {:activated, _}
+
+    Control.resume(control, "bat")
+    Control.tick(control)
+    assert_received {:activated, "script.charge"}
+  end
+
   test "dry_run decides and records, but writes nothing", c do
     :ok = Store.put(c.store, :config, config())
     :ok = Store.put(c.store, :plan, plan())
