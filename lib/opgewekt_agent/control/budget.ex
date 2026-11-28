@@ -35,7 +35,7 @@ defmodule OpgewektAgent.Control.Budget do
   # The first reading after a (re)start: what this quarter hour imported
   # before is unknown, so it is assumed to have run at the current power,
   # rather than nothing
-  def add(%__MODULE__{started?: false} = budget, grid_w, now) when is_number(grid_w) do
+  def add(%__MODULE__{started?: false}, grid_w, now) when is_number(grid_w) do
     start = quarter_start(now)
     elapsed_h = DateTime.diff(now, start) / 3600
 
