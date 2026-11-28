@@ -4,7 +4,9 @@ defmodule OpgewektAgent.HA.Inventory do
   map them to devices.
 
   Only what energy management can use, to keep a home's privacy: sensors
-  with an electrical or battery device class or unit, the controllable
+  with an electrical or battery device class or unit, charging status
+  sensors (enum sensors that can be `charging`, such as a car's or a
+  charger's status), the controllable
   domains `number`, `select`, `switch`, `button` and `input_button`, and
   Opgewekt's own scripts (`script.opgewekt_*`, the battery modes of a control
   configuration; other scripts stay home). Lights, cameras, people, phones'
@@ -47,12 +49,20 @@ defmodule OpgewektAgent.HA.Inventory do
 
       "sensor" ->
         attributes["device_class"] in @sensor_classes or
-          attributes["unit_of_measurement"] in @sensor_units
+          attributes["unit_of_measurement"] in @sensor_units or
+          charging_status?(attributes)
 
       _ ->
         false
     end
   end
+
+  # An enum sensor that tells whether something charges: a car's or a
+  # charger's status
+  defp charging_status?(%{"device_class" => "enum", "options" => options}) when is_list(options),
+    do: Enum.any?(options, &(is_binary(&1) and String.contains?(String.downcase(&1), "charging")))
+
+  defp charging_status?(_attributes), do: false
 
   defp entity(%{"entity_id" => entity_id} = state, entity_registry, device_registry) do
     attributes = Map.get(state, "attributes", %{})
