@@ -3,31 +3,50 @@ defmodule OpgewektAgent.Control.Ev do
   The car's charging, every control cycle (brief sections 13.5 and 13.6).
   Pure: returns the new state and the actions to take.
 
-  The rule is: no stop-and-go. A session starts once and stops once per
-  charging window; in between only the current changes.
+  The charging schedule decides when the car charges. The plan carries its
+  windows (`schedule`: `%{follow: true, windows: [...]}`, each window
+  `%{from:, until:, energy_wh:}` in UTC):
 
-    * **Start** when the plan wants the car to charge, the car is plugged in
-      and not charging, the box has no session yet and its last stop is at
-      least 30 minutes ago. First the current is set, then the switch.
-    * **Stop** only a session the box started, when the plan has no
-      charging for now and the next half hour.
-    * **Current** while charging: the plan's current (or, for a session
-      someone started by hand, the current it had then), lowered so the
-      quarter hour stays under the grid cap, never below the minimum (the
-      battery covers what is left). Written when it differs by at least
-      1 A, at most once a minute.
-    * A session someone started by hand is never stopped.
+    * **Outside a window** a car that charges is stopped, also one that
+      started by itself when it was plugged in or was started by hand.
+    * **When a window starts** a plugged-in car that doesn't charge (and
+      isn't full) is started. First the current is set, then the switch.
+    * **In a window** the car charges until the window ends or it has the
+      window's energy (`energy_wh`, measured from the charger's power, or
+      its current), then it is stopped. A car stopped by hand in a window
+      the box started isn't started again in that window.
+    * **Ignoring the schedule** (`follow: false`): the box never stops the
+      car; the car charges whenever it is plugged in, until it is full. A
+      car the box stopped before is started again.
+    * **No schedule** (no plan, or a plan without one): the box doesn't
+      start or stop the car.
 
-  Actions: `{:set_current, amps}`, `:start`, `:stop`.
+  No stop-and-go: sessions start and stop only at those moments, and never
+  a new command within a minute of the last one (the charger's state takes
+  a while to follow).
+
+  **Current** while charging: the plan's current when it plans charging
+  now (otherwise the maximum; with the schedule ignored, the current the
+  session started with), lowered so the quarter hour stays under the grid
+  cap, never below the minimum (the battery covers what is left). Written
+  when it differs by at least 1 A, at most once a minute.
+
+  Actions: `{:set_current, amps}`, `:start`, `{:stop, reason}` with reason
+  `outside_schedule`, `window_ended` or `energy_reached`.
   """
 
   @volts 230
   @write_every_s 60
-  @restart_after_s 30 * 60
+  @settle_s 60
   @charging ~w(charging starting)
   @unplugged [nil, "disconnected", "unavailable", "unknown"]
 
-  defstruct session: nil, last_stop_at: nil, last_write_at: nil
+  defstruct session: nil,
+            last_write_at: nil,
+            last_command_at: nil,
+            stopped_by_box: false,
+            window: nil,
+            last_at: nil
 
   @type t :: %__MODULE__{}
 
@@ -38,10 +57,12 @@ defmodule OpgewektAgent.Control.Ev do
     * `:status` - the charger's status (`charging`, `stopped`, `complete`,
       `disconnected`, ...)
     * `:setpoint_a` - the current limit now set; `:actual_a` - the current
-      the car draws per phase (nil if unknown)
+      the car draws per phase (nil if unknown); `:car_w` - the charger's
+      power (nil if unknown)
     * `:plan` - the plan's `ev` targets for now (`%{"mode" => "charge",
-      "max_current_a" => 16}`) or nil; `:upcoming` - those of the next two
-      quarter hours
+      "max_current_a" => 16}`) or nil
+    * `:schedule` - `%{follow: boolean, windows: [%{from:, until:,
+      energy_wh:}]}` or nil
     * `:min_a`, `:max_a`, `:phases` - the charger's specs
     * `:has_switch` - whether `charge_switch` is mapped
     * `:cap_w`, `:used_wh`, `:remaining_h` - the quarter hour's budget
@@ -51,18 +72,29 @@ defmodule OpgewektAgent.Control.Ev do
   def decide(%__MODULE__{} = state, input) do
     charging? = input.status in @charging
     plugged? = input.status not in @unplugged
+    window = active_window(input)
 
-    state = track_session(state, input, charging?, plugged?)
+    state =
+      state
+      |> track_energy(input, window, charging?)
+      |> track_session(input, window, charging?, plugged?)
+      |> forget_stop(plugged?)
 
     cond do
-      start?(state, input, charging?, plugged?) ->
-        amps = clamp(min(plan_a(input), budget_a(input)), input)
+      start?(state, input, window, charging?, plugged?) ->
+        amps = clamp(min(wanted_a(state, input), budget_a(input)), input)
 
-        {%{state | session: %{by_box: true, limit_a: plan_a(input)}, last_write_at: input.now},
-         [{:set_current, amps}, :start]}
+        {%{
+           state
+           | session: %{by_box: true, limit_a: wanted_a(state, input)},
+             stopped_by_box: false,
+             last_write_at: input.now,
+             last_command_at: input.now
+         }, [{:set_current, amps}, :start]}
 
-      stop?(state, input, charging?) ->
-        {%{state | session: nil, last_stop_at: input.now}, [:stop]}
+      reason = stop_reason(state, input, window, charging?) ->
+        {%{state | session: nil, stopped_by_box: true, last_command_at: input.now},
+         [{:stop, reason}]}
 
       charging? ->
         adjust_current(state, input)
@@ -72,56 +104,136 @@ defmodule OpgewektAgent.Control.Ev do
     end
   end
 
+  @doc """
+  The schedule's state for the status page: `:no_schedule`, `:ignored`,
+  `:outside_window`, or `{:in_window, until, delivered_wh, energy_wh}`.
+  """
+  def schedule_state(%__MODULE__{} = state, input) do
+    case {input.schedule, active_window(input)} do
+      {nil, _} ->
+        :no_schedule
+
+      {%{follow: false}, _} ->
+        :ignored
+
+      {_, nil} ->
+        :outside_window
+
+      {_, window} ->
+        {:in_window, window.until, delivered_wh(state, window), window.energy_wh}
+    end
+  end
+
+  # The window the schedule has now, or nil (also when it is ignored)
+  defp active_window(%{schedule: %{follow: true, windows: windows}, now: now}) do
+    Enum.find(windows, fn window ->
+      DateTime.compare(window.from, now) != :gt and DateTime.compare(now, window.until) == :lt
+    end)
+  end
+
+  defp active_window(_input), do: nil
+
+  # The energy the car took in the current window, from the charger's power
+  # between cycles (a gap of more than a minute isn't guessed)
+  defp track_energy(state, input, nil = _window, _charging?),
+    do: %{state | window: nil, last_at: input.now}
+
+  defp track_energy(state, input, window, charging?) do
+    current =
+      case state.window do
+        %{from: from} = current -> if from == window.from, do: current
+        nil -> nil
+      end || %{from: window.from, delivered_wh: 0.0}
+
+    seconds = if state.last_at, do: DateTime.diff(input.now, state.last_at, :millisecond) / 1000
+
+    added =
+      if charging? and is_number(seconds) and seconds > 0 and seconds <= 60,
+        do: car_w(input) * seconds / 3600,
+        else: 0.0
+
+    %{state | window: %{current | delivered_wh: current.delivered_wh + added}, last_at: input.now}
+  end
+
+  defp delivered_wh(%{window: %{from: from, delivered_wh: wh}}, %{from: from}), do: wh
+  defp delivered_wh(_state, _window), do: 0.0
+
+  defp energy_reached?(state, window),
+    do: delivered_wh(state, window) >= window.energy_wh
+
   # A session starts when the box starts it (see start?) or when the car
-  # charges without one (started by hand); it ends when the car isn't
-  # charging any more and the box won't wait for it
-  defp track_session(%{session: nil} = state, input, true = _charging?, _plugged?),
+  # charges without one (started by hand, or by the car when plugged in);
+  # it ends when the car isn't charging any more, except the box's own
+  # session in a window that still wants charging: a car stopped in the app
+  # isn't started again
+  defp track_session(%{session: nil} = state, input, _window, true = _charging?, _plugged?),
     do: %{state | session: %{by_box: false, limit_a: input.setpoint_a || input.max_a}}
 
-  defp track_session(%{session: %{by_box: false}} = state, _input, false, _plugged?),
+  defp track_session(%{session: %{by_box: true}} = state, input, window, false, plugged?) do
+    keep? = plugged? and input.status != "complete" and wants_charging?(state, window)
+    if keep?, do: state, else: %{state | session: nil}
+  end
+
+  defp track_session(%{session: %{}} = state, _input, _window, false, _plugged?),
     do: %{state | session: nil}
 
-  # The box's own session ends when the car is done, unplugged, or the plan
-  # no longer wants charging (a car stopped in the app isn't restarted)
-  defp track_session(%{session: %{by_box: true}} = state, input, false, plugged?) do
-    if not plugged? or input.status == "complete" or not plan_on?(input.plan),
-      do: %{state | session: nil},
-      else: state
+  defp track_session(state, _input, _window, _charging?, _plugged?), do: state
+
+  # Unplugged: whatever the box stopped before is forgotten
+  defp forget_stop(state, false = _plugged?), do: %{state | stopped_by_box: false}
+  defp forget_stop(state, _plugged?), do: state
+
+  defp wants_charging?(_state, nil), do: false
+  defp wants_charging?(state, window), do: not energy_reached?(state, window)
+
+  defp start?(state, input, window, charging?, plugged?) do
+    startable? =
+      input.has_switch and plugged? and not charging? and input.status != "complete" and
+        is_nil(state.session) and settled?(state, input.now)
+
+    startable? and
+      case input.schedule do
+        %{follow: true} -> wants_charging?(state, window)
+        # Undo the box's own stop once the schedule is ignored
+        %{follow: false} -> state.stopped_by_box
+        nil -> false
+      end
   end
 
-  defp track_session(state, _input, _charging?, _plugged?), do: state
-
-  defp start?(state, input, charging?, plugged?) do
-    input.has_switch and plugged? and not charging? and input.status != "complete" and
-      is_nil(state.session) and plan_on?(input.plan) and restart_allowed?(state, input.now)
+  defp stop_reason(state, %{schedule: %{follow: true}} = input, window, true = _charging?) do
+    if input.has_switch and settled?(state, input.now) do
+      cond do
+        window && energy_reached?(state, window) -> "energy_reached"
+        window -> nil
+        match?(%{by_box: true}, state.session) -> "window_ended"
+        true -> "outside_schedule"
+      end
+    end
   end
 
-  defp stop?(%{session: %{by_box: true}}, input, true = _charging?) do
-    input.has_switch and not plan_on?(input.plan) and not Enum.any?(input.upcoming, &plan_on?/1)
+  defp stop_reason(_state, _input, _window, _charging?), do: nil
+
+  defp settled?(%{last_command_at: nil}, _now), do: true
+  defp settled?(%{last_command_at: at}, now), do: DateTime.diff(now, at) >= @settle_s
+
+  # The current the session wants before the cap: the plan's when it plans
+  # charging now; with the schedule ignored, what the session started with
+  defp wanted_a(state, input) do
+    case {input.schedule, state.session} do
+      {%{follow: true}, _session} -> plan_a(input)
+      {_schedule, %{by_box: false, limit_a: limit}} when is_number(limit) -> clamp(limit, input)
+      _ -> plan_a(input)
+    end
   end
 
-  defp stop?(_state, _input, _charging?), do: false
-
-  defp restart_allowed?(%{last_stop_at: nil}, _now), do: true
-  defp restart_allowed?(%{last_stop_at: at}, now), do: DateTime.diff(now, at) >= @restart_after_s
-
-  defp plan_on?(%{"mode" => "charge"}), do: true
-  defp plan_on?(_plan), do: false
-
-  defp plan_a(%{plan: %{"max_current_a" => amps}} = input) when is_number(amps),
-    do: clamp(amps, input)
+  defp plan_a(%{plan: %{"mode" => "charge", "max_current_a" => amps}} = input)
+       when is_number(amps),
+       do: clamp(amps, input)
 
   defp plan_a(input), do: input.max_a
 
   defp adjust_current(state, input) do
-    wanted =
-      case state.session do
-        %{by_box: true} -> plan_a(input)
-        %{limit_a: limit} when is_number(limit) -> limit
-        _ -> input.max_a
-      end
-
-    amps = clamp(min(wanted, budget_a(input)), input)
+    amps = clamp(min(wanted_a(state, input), budget_a(input)), input)
 
     write? =
       is_number(input.setpoint_a) and abs(amps - input.setpoint_a) >= 1 and
@@ -152,7 +264,12 @@ defmodule OpgewektAgent.Control.Ev do
 
   defp budget_a(input), do: input.max_a
 
-  defp car_w(%{actual_a: amps, phases: phases}) when is_number(amps), do: amps * @volts * phases
+  # The car's power: the charger's reading, else its current, else nothing
+  defp car_w(%{car_w: watts}) when is_number(watts), do: max(watts, 0)
+
+  defp car_w(%{actual_a: amps, phases: phases}) when is_number(amps),
+    do: amps * @volts * phases
+
   defp car_w(_input), do: 0
 
   defp clamp(amps, input), do: amps |> max(input.min_a) |> min(input.max_a) |> round()

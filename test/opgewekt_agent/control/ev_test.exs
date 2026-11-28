@@ -3,7 +3,10 @@ defmodule OpgewektAgent.Control.EvTest do
 
   alias OpgewektAgent.Control.Ev
 
-  @t0 ~U[2026-11-28 23:00:00Z]
+  @t0 ~U[2026-11-28 22:35:00Z]
+
+  # One window: 22:35 until 22:45 UTC, 5 kWh
+  @window %{from: @t0, until: DateTime.add(@t0, 600), energy_wh: 5_000}
 
   defp input(overrides) do
     Map.merge(
@@ -12,8 +15,9 @@ defmodule OpgewektAgent.Control.EvTest do
         status: "stopped",
         setpoint_a: 16.0,
         actual_a: nil,
+        car_w: nil,
         plan: %{"mode" => "charge", "max_current_a" => 16.0},
-        upcoming: [%{"mode" => "charge"}, %{"mode" => "charge"}],
+        schedule: %{follow: true, windows: [@window]},
         min_a: 5,
         max_a: 16,
         phases: 3,
@@ -27,25 +31,117 @@ defmodule OpgewektAgent.Control.EvTest do
     )
   end
 
-  test "starts once, at a current that fits under the cap, then only adjusts the current" do
+  defp at(seconds), do: DateTime.add(@t0, seconds)
+
+  defp charging(amps \\ 16.0),
+    do: [status: "charging", setpoint_a: amps, actual_a: amps, cap_w: 20_000]
+
+  test "starts once when a window starts, at a current that fits, then only adjusts it" do
     # House 1.2 kW, 4 kW cap: (3840 - 1200) / 690 = 3 A, so the minimum
     {ev, actions} = Ev.decide(%Ev{}, input([]))
     assert actions == [{:set_current, 5}, :start]
 
     # Starting takes a while: no second start
-    assert {ev, []} = Ev.decide(ev, input(now: DateTime.add(@t0, 10), setpoint_a: 5.0))
+    assert {ev, []} = Ev.decide(ev, input(now: at(10), setpoint_a: 5.0))
 
     # Charging at 5 A: nothing to change
     charging = [status: "charging", setpoint_a: 5.0, actual_a: 5.0, grid_w: 4_650]
-    assert {ev, []} = Ev.decide(ev, input([now: DateTime.add(@t0, 70)] ++ charging))
+    assert {ev, []} = Ev.decide(ev, input([now: at(70)] ++ charging))
 
     # The battery covers part of the house: room for more current
-    {ev, actions} = Ev.decide(ev, input(charging ++ [now: DateTime.add(@t0, 140), grid_w: 2_900]))
+    {ev, actions} = Ev.decide(ev, input(charging ++ [now: at(140), grid_w: 2_900]))
     assert actions == [{:set_current, 6}]
 
     # Never twice within a minute
-    assert {_ev, []} =
-             Ev.decide(ev, input(charging ++ [now: DateTime.add(@t0, 160), grid_w: 2_000]))
+    assert {_ev, []} = Ev.decide(ev, input(charging ++ [now: at(160), grid_w: 2_000]))
+  end
+
+  test "stops a car that charges outside the schedule, also one that started by itself" do
+    # Plugged in at 21:00: the car starts by itself
+    {ev, actions} = Ev.decide(%Ev{}, input([now: ~U[2026-11-28 21:00:00Z]] ++ charging()))
+    assert actions == [{:stop, "outside_schedule"}]
+
+    # The charger is slow to follow: no second stop within a minute
+    assert {ev, []} = Ev.decide(ev, input([now: ~U[2026-11-28 21:00:30Z]] ++ charging()))
+
+    # Stopped; nothing happens until the window starts
+    assert {ev, []} = Ev.decide(ev, input(now: ~U[2026-11-28 21:30:00Z]))
+    assert {_ev, [{:set_current, 5}, :start]} = Ev.decide(ev, input([]))
+  end
+
+  test "stops the car when the window ends" do
+    {ev, [_, :start]} = Ev.decide(%Ev{}, input([]))
+    {ev, []} = Ev.decide(ev, input([now: at(70)] ++ charging()))
+    assert {_ev, [{:stop, "window_ended"}]} = Ev.decide(ev, input([now: at(600)] ++ charging()))
+  end
+
+  test "stops the car once it has the window's energy, and doesn't start it again" do
+    window = %{@window | until: DateTime.add(@t0, 7_200), energy_wh: 1_000}
+    schedule = [schedule: %{follow: true, windows: [window]}]
+
+    # 11 kW measured by the charger: 1 kWh after about 5.5 minutes
+    {ev, [_, :start]} = Ev.decide(%Ev{}, input(schedule))
+
+    ev =
+      Enum.reduce(1..32, ev, fn n, ev ->
+        {ev, actions} =
+          Ev.decide(ev, input(schedule ++ charging() ++ [now: at(n * 10), car_w: 11_000]))
+
+        refute Enum.any?(actions, &match?({:stop, _}, &1))
+        ev
+      end)
+
+    assert {ev, [{:stop, "energy_reached"}]} =
+             Ev.decide(ev, input(schedule ++ charging() ++ [now: at(330), car_w: 11_000]))
+
+    assert {_ev, []} = Ev.decide(ev, input(schedule ++ [now: at(600)]))
+  end
+
+  test "a car charging by hand in a window charges on, until the window's energy" do
+    window = %{@window | energy_wh: 100}
+    schedule = [schedule: %{follow: true, windows: [window]}]
+
+    {ev, []} = Ev.decide(%Ev{}, input(schedule ++ charging()))
+    # Without a power reading the current counts: 16 A on 3 phases is 11 kW
+    {ev, []} = Ev.decide(ev, input(schedule ++ charging() ++ [now: at(10)]))
+    {ev, []} = Ev.decide(ev, input(schedule ++ charging() ++ [now: at(20)]))
+
+    assert {_ev, [{:stop, "energy_reached"}]} =
+             Ev.decide(ev, input(schedule ++ charging() ++ [now: at(40)]))
+  end
+
+  test "a car stopped in the app during the box's session isn't started again" do
+    {ev, [_, :start]} = Ev.decide(%Ev{}, input([]))
+    {ev, []} = Ev.decide(ev, input([now: at(70)] ++ charging()))
+    assert {_ev, []} = Ev.decide(ev, input(now: at(200)))
+  end
+
+  test "ignoring the schedule: never stops the car, and undoes the box's own stop" do
+    ignored = [schedule: %{follow: false, windows: []}, now: ~U[2026-11-28 21:00:00Z]]
+
+    # A car charging when plugged in charges on, kept under the cap
+    {_ev, actions} = Ev.decide(%Ev{}, input(ignored ++ [status: "charging", setpoint_a: 16.0]))
+    assert actions == [{:set_current, 5}]
+
+    # Stopped by the box before the schedule was switched off: started again
+    stopped = %Ev{stopped_by_box: true}
+    assert {ev, [_, :start]} = Ev.decide(stopped, input(ignored))
+
+    # Unplugged: forgotten
+    {ev, []} =
+      Ev.decide(
+        %{ev | session: nil, stopped_by_box: true},
+        input(ignored ++ [status: "disconnected"])
+      )
+
+    refute ev.stopped_by_box
+  end
+
+  test "no schedule (no plan): never starts or stops the car" do
+    assert {_ev, []} = Ev.decide(%Ev{}, input(schedule: nil))
+
+    {_ev, actions} = Ev.decide(%Ev{}, input([schedule: nil] ++ charging()))
+    refute Enum.any?(actions, &match?({:stop, _}, &1))
   end
 
   test "a peak lowers the current to the minimum, but never stops the session" do
@@ -54,34 +150,16 @@ defmodule OpgewektAgent.Control.EvTest do
     assert {_ev, [{:set_current, 5}]} = Ev.decide(ev, input(peak))
   end
 
-  test "stops a box session once the plan has no charging for the next half hour" do
-    ev = %Ev{session: %{by_box: true, limit_a: 16}}
-    charging = [status: "charging", setpoint_a: 16.0, actual_a: 16.0, grid_w: 12_000]
-
-    # Plan off now, but charging again within the half hour: keep going
-    assert {_ev, actions} = Ev.decide(ev, input([plan: nil] ++ charging))
-    refute :stop in actions
-
-    assert {ev, [:stop]} = Ev.decide(ev, input([plan: nil, upcoming: [nil, nil]] ++ charging))
-
-    # No new start within 30 minutes, then one start
-    back = [status: "stopped", plan: %{"mode" => "charge"}]
-    assert {_ev, []} = Ev.decide(ev, input([now: DateTime.add(@t0, 600)] ++ back))
-    assert {_ev, [_, :start]} = Ev.decide(ev, input([now: DateTime.add(@t0, 1_900)] ++ back))
-  end
-
-  test "a session started by hand is never stopped, only kept under the cap" do
+  test "a session started by hand with the schedule ignored goes back to its own current" do
     manual = [
       status: "charging",
       setpoint_a: 12.0,
       actual_a: 12.0,
-      plan: nil,
-      upcoming: [nil, nil]
+      schedule: %{follow: false, windows: []}
     ]
 
     {ev, actions} = Ev.decide(%Ev{}, input(manual ++ [grid_w: 9_500, used_wh: 600.0]))
     assert actions == [{:set_current, 5}]
-    refute :stop in actions
 
     # Room again: back up to what it was set to by hand, not more
     {_ev, actions} =
@@ -90,7 +168,7 @@ defmodule OpgewektAgent.Control.EvTest do
         input(
           manual ++
             [
-              now: DateTime.add(@t0, 70),
+              now: at(70),
               setpoint_a: 5.0,
               actual_a: 5.0,
               grid_w: 4_000,
@@ -119,10 +197,17 @@ defmodule OpgewektAgent.Control.EvTest do
     assert {_ev, []} = Ev.decide(ev, input(charging))
   end
 
-  test "nothing without a plan to charge, a plugged car or a switch" do
-    assert {_ev, []} = Ev.decide(%Ev{}, input(plan: nil))
+  test "nothing without a plugged car, with a full car or without a switch" do
     assert {_ev, []} = Ev.decide(%Ev{}, input(status: "disconnected"))
     assert {_ev, []} = Ev.decide(%Ev{}, input(status: "complete"))
     assert {_ev, []} = Ev.decide(%Ev{}, input(has_switch: false))
+    assert {_ev, []} = Ev.decide(%Ev{}, input([has_switch: false, now: at(-600)] ++ charging()))
+  end
+
+  test "the schedule's state for the status page" do
+    assert Ev.schedule_state(%Ev{}, input(schedule: nil)) == :no_schedule
+    assert Ev.schedule_state(%Ev{}, input(schedule: %{follow: false, windows: []})) == :ignored
+    assert Ev.schedule_state(%Ev{}, input(now: at(-60))) == :outside_window
+    assert {:in_window, _until, +0.0, 5_000} = Ev.schedule_state(%Ev{}, input([]))
   end
 end
