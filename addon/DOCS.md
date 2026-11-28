@@ -47,6 +47,15 @@ The **Control** option decides whether the add-on may change anything:
   back. Switch to `on` only during commissioning, on Opgewekt's
   instruction.
 
+With `on`, every 10 seconds the add-on puts the battery in the mode the
+Opgewekt plan wants for the current quarter hour (normal, hold, or
+charging from the grid). Whatever the plan says, it keeps each quarter
+hour's grid import under the installation's maximum (the capacity tariff
+counts quarter-hour averages), never discharges below the minimum charge,
+and gives the battery back to the inverter when there is no plan or the
+readings stop. The panel shows what it is doing; `dry_run` shows the same
+without changing anything.
+
 A battery is controlled through a few Home Assistant scripts
 (`script.opgewekt_battery_*`) that Opgewekt provides for your inverter.
 After a test, a cancelled test or a restart, the add-on always puts the

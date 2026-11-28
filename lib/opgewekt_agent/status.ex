@@ -20,7 +20,12 @@ defmodule OpgewektAgent.Status do
     home_assistant: nil,
     ha_version: nil,
     telemetry_waiting: 0,
-    telemetry_sent_at: nil
+    telemetry_sent_at: nil,
+    edge_mode: nil,
+    battery_mode: nil,
+    battery_reason: nil,
+    quarter_import_wh: nil,
+    quarter_limit_wh: nil
   }
 
   def start_link(opts),

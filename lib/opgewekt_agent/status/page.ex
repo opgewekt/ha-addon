@@ -122,7 +122,7 @@ defmodule OpgewektAgent.Status.Page do
           <dt>Configuration</dt><dd>#{version(status.config_version)}</dd>
           <dt>Plan</dt><dd>#{version(status.plan_version)}#{until(status.plan_expires_at)}</dd>
           <dt>Telemetry</dt><dd>#{telemetry(status)}</dd>
-          <dt>Control</dt><dd>#{escape(status.control)}</dd>
+          <dt>Control</dt><dd>#{escape(status.control)}#{control_detail(status)}</dd>
           <dt>Box</dt><dd>#{escape(status.hardware_id || "–")}</dd>
           <dt>Agent</dt><dd>#{escape(OpgewektAgent.version())}</dd>
         </dl>
@@ -189,6 +189,21 @@ defmodule OpgewektAgent.Status.Page do
   defp unit("soc"), do: "%"
   defp unit("current" <> _), do: "A"
   defp unit(_role), do: ""
+
+  defp control_detail(%{battery_mode: mode} = status) when is_binary(mode) do
+    edge = status[:edge_mode] |> to_string() |> String.replace("_", " ")
+
+    quarter =
+      if status[:quarter_limit_wh],
+        do:
+          " · this quarter hour #{status[:quarter_import_wh]} of #{status[:quarter_limit_wh]} Wh",
+        else: ""
+
+    " <span class=\"muted\">· #{escape(edge)} · battery #{escape(mode)} " <>
+      "(#{escape(status[:battery_reason])})#{escape(quarter)}</span>"
+  end
+
+  defp control_detail(_status), do: ""
 
   defp telemetry(status) do
     waiting = status[:telemetry_waiting] || 0

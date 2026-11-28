@@ -19,10 +19,25 @@ defmodule OpgewektAgent.Application do
         OpgewektAgent.HA
       ] ++
         telemetry() ++
+        control() ++
         status_page() ++
         platform_link()
 
     Supervisor.start_link(children, strategy: :one_for_one, name: OpgewektAgent.Supervisor)
+  end
+
+  defp control do
+    if Application.get_env(:opgewekt_agent, :control_loop, true) do
+      control =
+        case Options.load() do
+          {:ok, options} -> options.control
+          {:error, _} -> "off"
+        end
+
+      [{OpgewektAgent.Control, control: control}]
+    else
+      []
+    end
   end
 
   defp telemetry do

@@ -40,6 +40,7 @@ defmodule OpgewektAgent.Platform.Session do
     :plan_version,
     ha_version: nil,
     control: "off",
+    edge_mode: "unknown",
     running_tests: MapSet.new(),
     finished_tests: %{}
   ]
@@ -96,7 +97,7 @@ defmodule OpgewektAgent.Platform.Session do
     %{
       "agent_version" => OpgewektAgent.version(),
       "ha_version" => session.ha_version,
-      "edge_mode" => "unknown",
+      "edge_mode" => session.edge_mode,
       "applied_config_version" => session.config_version,
       "applied_plan_version" => session.plan_version
     }
