@@ -138,10 +138,13 @@ defmodule OpgewektAgent.Control.Ev do
   defp budget_a(%{cap_w: cap} = input) when is_number(cap) do
     limit_wh = OpgewektAgent.Control.Budget.limit_wh(cap)
 
+    # What the rest of the quarter hour allows, but never more than the cap
+    # itself: room left over in the quarter (because the battery covered
+    # its start) isn't for the car
     allowed_w =
       if input.remaining_h > 0.002,
-        do: (limit_wh - input.used_wh) / input.remaining_h,
-        else: cap
+        do: min((limit_wh - input.used_wh) / input.remaining_h, limit_wh * 4),
+        else: limit_wh * 4
 
     house_w = (input.grid_w || 0) - car_w(input)
     floor((allowed_w - house_w) / (@volts * input.phases))
