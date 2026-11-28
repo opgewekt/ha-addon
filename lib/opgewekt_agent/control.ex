@@ -18,7 +18,10 @@ defmodule OpgewektAgent.Control do
     (`OpgewektAgent.Platform.Link`).
   * Records events: `battery_mode_changed`, `fallback_entered` /
     `fallback_left`, `safe_stop_entered` / `safe_stop_left`,
-    `safety_limit_hit` (the peak guard stepped in, once per quarter hour).
+    `safety_limit_hit` (the peak guard stepped in, once per quarter hour),
+    `ev_session_started` / `ev_session_stopped` (with the `reason`).
+  * The car follows the charging schedule the plan carries
+    (`OpgewektAgent.Control.Ev`).
   """
   use GenServer
 
@@ -280,9 +283,9 @@ defmodule OpgewektAgent.Control do
           status: entity_state(state, entities["status"]),
           setpoint_a: entity_number(state, entities["current_limit"]),
           actual_a: entity_number(state, entities["current"]),
+          car_w: config |> Sources.from_config() |> value({:id, charger["id"]}, "power", state),
           plan: ev_targets(current_slot(plan, now)),
-          upcoming:
-            for(s <- [900, 1800], do: ev_targets(current_slot(plan, DateTime.add(now, s)))),
+          schedule: ev_schedule(plan, now),
           min_a: specs["min_current_a"] || 6,
           max_a: specs["max_current_a"] || 16,
           phases: specs["phases"] || 3,
@@ -308,6 +311,26 @@ defmodule OpgewektAgent.Control do
 
   defp ev_targets(%{"ev" => ev}) when is_map(ev), do: ev
   defp ev_targets(_slot), do: nil
+
+  # The charging schedule of a plan that runs now: its windows in UTC, or
+  # whether the site ignores it; nil without one (no plan, an expired plan
+  # or one from before schedules)
+  @doc false
+  def ev_schedule(plan, now) do
+    with %{} <- current_slot(plan, now),
+         %{"follow_schedule" => follow} = ev when is_boolean(follow) <- plan["ev"] do
+      windows =
+        for %{"from" => from, "until" => until, "energy_wh" => wh} <- ev["windows"] || [],
+            {:ok, from, _} <- [DateTime.from_iso8601(from)],
+            {:ok, until, _} <- [DateTime.from_iso8601(until)],
+            is_number(wh),
+            do: %{from: from, until: until, energy_wh: wh}
+
+      %{follow: follow, windows: windows}
+    else
+      _ -> nil
+    end
+  end
 
   defp entity_state(state, %{"entity_id" => entity_id}) do
     case state.state_fun.(entity_id) do
@@ -343,13 +366,17 @@ defmodule OpgewektAgent.Control do
     state
   end
 
-  defp ev_action(state, action, entities, _input) when action in [:start, :stop] do
+  defp ev_action(state, action, entities, _input) when action == :start or is_tuple(action) do
     on? = action == :start
 
     case state.switch.(entities["charge_switch"]["entity_id"], on?) do
       :ok ->
         Logger.info("Car: #{describe(action)}")
-        record(state, if(on?, do: "ev_session_started", else: "ev_session_stopped"), %{}, "info")
+
+        case action do
+          :start -> record(state, "ev_session_started", %{}, "info")
+          {:stop, reason} -> record(state, "ev_session_stopped", %{"reason" => reason}, "info")
+        end
 
       {:error, reason} ->
         Logger.error("Can't #{describe(action)}: #{inspect(reason)}")
@@ -360,7 +387,7 @@ defmodule OpgewektAgent.Control do
 
   defp describe({:set_current, amps}), do: "set the car's current to #{amps} A"
   defp describe(:start), do: "start charging the car"
-  defp describe(:stop), do: "stop charging the car"
+  defp describe({:stop, reason}), do: "stop charging the car (#{reason})"
 
   defp ev_status(state, input, ev) do
     session =
@@ -370,12 +397,31 @@ defmodule OpgewektAgent.Control do
         nil -> "no session"
       end
 
+    schedule =
+      case Ev.schedule_state(ev, input) do
+        :no_schedule ->
+          "no schedule"
+
+        :ignored ->
+          "schedule ignored"
+
+        :outside_window ->
+          "outside the schedule"
+
+        {:in_window, until, delivered_wh, energy_wh} ->
+          "window until #{Calendar.strftime(until, "%H:%M")} UTC, " <>
+            "#{format_kwh(delivered_wh)}/#{format_kwh(energy_wh)} kWh"
+      end
+
     status(state, %{
-      ev: "#{input.status || "unknown"} · #{session} · limit #{format_a(input.setpoint_a)}"
+      ev:
+        "#{input.status || "unknown"} · #{session} · limit #{format_a(input.setpoint_a)} · #{schedule}"
     })
 
     state
   end
+
+  defp format_kwh(wh), do: :erlang.float_to_binary(wh / 1000, decimals: 1)
 
   defp format_a(nil), do: "?"
   defp format_a(amps), do: "#{round(amps)} A"

@@ -224,7 +224,8 @@ defmodule OpgewektAgent.ControlTest do
       ])
     end
 
-    defp ev_plan do
+    # Car charging planned 12:00-13:00, in a window from 12:00 until 12:10
+    defp ev_plan(windows \\ [{"2026-11-28T12:00:00Z", "2026-11-28T12:10:00Z"}]) do
       slots =
         for q <- 0..3 do
           %{
@@ -233,41 +234,55 @@ defmodule OpgewektAgent.ControlTest do
           }
         end
 
-      %{"version" => 8, "expires_at" => "2026-11-28T13:00:00Z", "slots" => slots}
+      %{
+        "version" => 8,
+        "expires_at" => "2026-11-28T13:00:00Z",
+        "slots" => slots,
+        "ev" => %{
+          "follow_schedule" => true,
+          "windows" =>
+            for(
+              {from, until} <- windows,
+              do: %{"from" => from, "until" => until, "energy_wh" => 5_000}
+            )
+        }
+      }
     end
 
-    test "starts the car once, at a current that fits, with control on", %{tmp_dir: dir} = c do
-      :ok = Store.put(c.store, :config, ev_config())
-      :ok = Store.put(c.store, :plan, ev_plan())
+    defp start_car(c, car_status) do
       test_pid = self()
 
       car_state = fn
         "sensor.p1" -> %{"state" => "1200"}
-        "sensor.car_status" -> %{"state" => "stopped"}
+        "sensor.car_status" -> %{"state" => car_status}
         "number.car_limit" -> %{"state" => "16"}
         "sensor.car_current" -> %{"state" => "0"}
         _ -> nil
       end
 
-      control =
-        start_supervised!(
-          {Control,
-           control: "on",
-           store: c.store,
-           events: nil,
-           status: nil,
-           state_fun: car_state,
-           available_fun: fn -> true end,
-           activate: fn _ -> :ok end,
-           set_number: fn entity, value -> send(test_pid, {:set_number, entity, value}) && :ok end,
-           switch: fn entity, on? -> send(test_pid, {:switch, entity, on?}) && :ok end,
-           clock: fn -> @t0 end,
-           auto: false,
-           name: nil},
-          id: make_ref()
-        )
+      start_supervised!(
+        {Control,
+         control: "on",
+         store: c.store,
+         events: nil,
+         status: nil,
+         state_fun: car_state,
+         available_fun: fn -> true end,
+         activate: fn _ -> :ok end,
+         set_number: fn entity, value -> send(test_pid, {:set_number, entity, value}) && :ok end,
+         switch: fn entity, on? -> send(test_pid, {:switch, entity, on?}) && :ok end,
+         clock: fn -> @t0 end,
+         auto: false,
+         name: nil},
+        id: make_ref()
+      )
+    end
 
-      _ = dir
+    test "starts the car once when its window starts, at a current that fits", c do
+      :ok = Store.put(c.store, :config, ev_config())
+      :ok = Store.put(c.store, :plan, ev_plan())
+      control = start_car(c, "stopped")
+
       Control.tick(control)
       # 4 kW cap, 1.2 kW house: the minimum, then the switch
       assert_received {:set_number, "number.car_limit", 5}
@@ -275,6 +290,23 @@ defmodule OpgewektAgent.ControlTest do
 
       Control.tick(control)
       refute_received {:switch, _, _}
+    end
+
+    test "stops a car that charges outside its windows", c do
+      :ok = Store.put(c.store, :config, ev_config())
+      :ok = Store.put(c.store, :plan, ev_plan([{"2026-11-28T22:35:00Z", "2026-11-28T22:45:00Z"}]))
+      control = start_car(c, "charging")
+
+      Control.tick(control)
+      assert_received {:switch, "switch.car_charge", false}
+    end
+
+    test "reads the schedule from a running plan only" do
+      plan = ev_plan()
+      assert %{follow: true, windows: [%{energy_wh: 5_000}]} = Control.ev_schedule(plan, @t0)
+      assert Control.ev_schedule(plan, ~U[2026-11-28 14:00:00Z]) == nil
+      assert Control.ev_schedule(Map.delete(plan, "ev"), @t0) == nil
+      assert Control.ev_schedule(nil, @t0) == nil
     end
   end
 end

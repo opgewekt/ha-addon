@@ -56,12 +56,16 @@ and gives the battery back to the inverter when there is no plan or the
 readings stop. The panel shows what it is doing; `dry_run` shows the same
 without changing anything.
 
-The car charges in one continuous session per charging window from the
-Opgewekt portal's schedule: the add-on starts it once and stops it once,
-and in between only changes the charging current (lower when a quarter
-hour would go over the maximum, never below the minimum; the battery
-covers the rest). A session you start yourself is never stopped, only
-kept under the maximum.
+The car charges in the windows of the charging schedule in the Opgewekt
+portal. Outside a window the add-on stops a car that charges, also when
+it started by itself after being plugged in. When a window starts, it
+starts a plugged-in car, and it stops it when the window ends or the car
+has the energy set for that window. In between it only changes the
+charging current (lower when a quarter hour would go over the maximum,
+never below the minimum; the battery covers the rest). With "Ignore the
+schedule" on in the portal, the add-on never stops the car: it charges
+whenever it is plugged in, until it is full, kept under the maximum.
+Without a plan from Opgewekt the add-on doesn't start or stop the car.
 
 A battery is controlled through a few Home Assistant scripts
 (`script.opgewekt_battery_*`) that Opgewekt provides for your inverter.
