@@ -79,7 +79,8 @@ defmodule OpgewektAgent.Platform.Link do
         live_timer: nil,
         activate: Keyword.get(opts, :activate, &OpgewektAgent.HA.activate/1),
         task_supervisor: Keyword.get(opts, :task_supervisor, OpgewektAgent.TaskSupervisor),
-        mode_test: Keyword.get(opts, :mode_test, [])
+        mode_test: Keyword.get(opts, :mode_test, []),
+        control_server: Keyword.get(opts, :control_server, OpgewektAgent.Control)
       )
 
     {:ok, socket, {:continue, :start}}
@@ -325,7 +326,12 @@ defmodule OpgewektAgent.Platform.Link do
 
   @impl Slipstream
   def handle_info(:heartbeat, socket) do
-    session = %{socket.assigns.session | ha_version: OpgewektAgent.HA.version()}
+    session = %{
+      socket.assigns.session
+      | ha_version: OpgewektAgent.HA.version(),
+        edge_mode: edge_mode(socket)
+    }
+
     socket = assign(socket, :session, session)
 
     socket =
@@ -456,6 +462,16 @@ defmodule OpgewektAgent.Platform.Link do
 
       _ ->
         {:noreply, socket}
+    end
+  end
+
+  defp edge_mode(socket) do
+    case socket.assigns.control_server do
+      nil ->
+        "unknown"
+
+      server ->
+        if GenServer.whereis(server), do: OpgewektAgent.Control.edge_mode(server), else: "unknown"
     end
   end
 
