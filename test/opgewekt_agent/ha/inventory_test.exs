@@ -20,6 +20,14 @@ defmodule OpgewektAgent.HA.InventoryTest do
       state("script.opgewekt_battery_normal"),
       state("script.good_night"),
       state("button.inverter_restart"),
+      state("sensor.bauffcar_charging", %{
+        "device_class" => "enum",
+        "options" => ["starting", "charging", "stopped", "complete", "disconnected"]
+      }),
+      state("sensor.bauffcar_shift_state", %{
+        "device_class" => "enum",
+        "options" => ["p", "d", "r", "n"]
+      }),
       state("sensor.outside_temperature", %{
         "device_class" => "temperature",
         "unit_of_measurement" => "°C"
@@ -39,6 +47,7 @@ defmodule OpgewektAgent.HA.InventoryTest do
              "number.bauffcar_charge_current",
              "script.opgewekt_battery_normal",
              "select.sma_mode",
+             "sensor.bauffcar_charging",
              "sensor.p1_meter_power",
              "sensor.sma_battery_soc_total",
              "sensor.wall_connector_power",
