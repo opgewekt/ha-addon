@@ -25,7 +25,7 @@ defmodule OpgewektAgent.Control do
   require Logger
 
   alias OpgewektAgent.{Events, Status, Store}
-  alias OpgewektAgent.Control.{Budget, Decision, Ev}
+  alias OpgewektAgent.Control.{Budget, Decision, Ev, Stability}
   alias OpgewektAgent.Telemetry.Sources
 
   @tick_ms 10_000
@@ -71,6 +71,9 @@ defmodule OpgewektAgent.Control do
       set_number: Keyword.get(opts, :set_number, &OpgewektAgent.HA.set_number/2),
       switch: Keyword.get(opts, :switch, &OpgewektAgent.HA.switch/2),
       ev: %Ev{},
+      stability: %Stability{},
+      # What the grid would carry with the battery idle (careful estimate)
+      idle_estimate: nil,
       now_fun: now_fun,
       budget: Budget.new(now),
       # The mode the box set (nil: it hasn't touched the battery)
@@ -141,7 +144,8 @@ defmodule OpgewektAgent.Control do
           | edge_mode: nil,
             decision: nil,
             budget: Budget.add(state.budget, grid_w, now),
-            last_grid_w: grid_w
+            last_grid_w: grid_w,
+            idle_estimate: grid_w
         }
 
       battery ->
@@ -149,6 +153,10 @@ defmodule OpgewektAgent.Control do
         state = seen(state, readings, now)
         state = %{state | budget: Budget.add(state.budget, readings.grid_w, now)}
         state = learn_charge_w(state, readings)
+
+        stability = Stability.observe(state.stability, current_idle_w(state), now)
+        idle_estimate = Stability.idle_estimate(stability, current_idle_w(state))
+        state = %{state | stability: stability, idle_estimate: idle_estimate}
 
         input = %{
           readings_ok: readings_ok?(state, now),
@@ -158,14 +166,20 @@ defmodule OpgewektAgent.Control do
           cap_w: get_in(config, ["payload", "safety", "max_grid_import_w"]),
           used_wh: state.budget.used_wh,
           remaining_h: Budget.remaining_h(state.budget, now),
-          idle_grid_w: idle_grid_w(state),
+          idle_grid_w: idle_estimate,
           charge_w: state.charge_w,
           modes: battery.modes
         }
 
-        decision = Decision.decide(input)
+        {decision, stability} =
+          Stability.stabilize(
+            state.stability,
+            Decision.decide(input),
+            state.budget.quarter_start,
+            now
+          )
 
-        state
+        %{state | stability: stability}
         |> edge_events(decision)
         |> guard_event(decision, input)
         |> apply_mode(decision, battery, now)
@@ -235,7 +249,9 @@ defmodule OpgewektAgent.Control do
           cap_w: get_in(config, ["payload", "safety", "max_grid_import_w"]),
           used_wh: state.budget.used_wh,
           remaining_h: Budget.remaining_h(state.budget, now),
-          grid_w: state.last_grid_w
+          # The car's room excludes what the battery delivers: the battery
+          # only covers what the car pushes over the cap
+          grid_w: state.idle_estimate || state.last_grid_w
         }
 
         {ev, actions} = Ev.decide(state.ev, input)
@@ -374,12 +390,12 @@ defmodule OpgewektAgent.Control do
       is_number(state.last_grid_w) and is_number(state.last_soc)
   end
 
-  # What the grid would carry with the battery idle; missing battery power
-  # counts as idle
-  defp idle_grid_w(%{last_grid_w: grid, last_battery_w: battery}) when is_number(grid),
+  # What the grid would carry with the battery idle, from the last
+  # readings; missing battery power counts as idle
+  defp current_idle_w(%{last_grid_w: grid, last_battery_w: battery}) when is_number(grid),
     do: grid - if(is_number(battery), do: battery, else: 0)
 
-  defp idle_grid_w(_state), do: 0
+  defp current_idle_w(_state), do: nil
 
   # While charging from the grid, learn what the charge script really draws
   defp learn_charge_w(%{applied: "charge"} = state, %{battery_w: battery})
