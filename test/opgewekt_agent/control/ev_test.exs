@@ -69,6 +69,33 @@ defmodule OpgewektAgent.Control.EvTest do
     assert {_ev, [{:set_current, 5}, :start]} = Ev.decide(ev, input([]))
   end
 
+  test "a car that keeps charging after a stop gets the next stop only after 5 minutes" do
+    outside = [now: ~U[2026-11-29 07:17:00Z]] ++ charging()
+    {ev, [{:stop, "outside_schedule"}]} = Ev.decide(%Ev{}, input(outside))
+
+    # Its cloud connection is slow: still charging a few minutes later
+    for s <- [60, 120, 240] do
+      assert {_ev, []} =
+               Ev.decide(ev, input(Keyword.put(outside, :now, DateTime.add(outside[:now], s))))
+    end
+
+    assert {_ev, [{:stop, "outside_schedule"}]} =
+             Ev.decide(ev, input(Keyword.put(outside, :now, DateTime.add(outside[:now], 300))))
+  end
+
+  test "counts the energy from the current, finer than a power sensor in whole kW" do
+    window = %{@window | energy_wh: 100}
+    schedule = [schedule: %{follow: true, windows: [window]}]
+    # 5 A on 3 phases is 3.45 kW; the sensor says 4 kW
+    car = [status: "charging", setpoint_a: 5.0, actual_a: 5.0, car_w: 4_000, cap_w: 20_000]
+
+    {ev, _actions} = Ev.decide(%Ev{}, input(schedule ++ car))
+    {ev, _actions} = Ev.decide(ev, input(schedule ++ car ++ [now: at(60)]))
+    # 3.45 kW for 100 s is 95.8 Wh (4 kW would be 111 Wh)
+    {ev, _actions} = Ev.decide(ev, input(schedule ++ car ++ [now: at(100)]))
+    assert_in_delta ev.window.delivered_wh, 95.8, 0.1
+  end
+
   test "stops the car when the window ends" do
     {ev, [_, :start]} = Ev.decide(%Ev{}, input([]))
     {ev, []} = Ev.decide(ev, input([now: at(70)] ++ charging()))

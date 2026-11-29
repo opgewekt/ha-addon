@@ -2,7 +2,7 @@ defmodule OpgewektAgent.MixProject do
   use Mix.Project
 
   # Must equal `version` in addon/config.yaml (checked by a test)
-  @version "0.9.0"
+  @version "0.9.1"
 
   def project do
     [

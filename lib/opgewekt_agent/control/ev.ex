@@ -12,8 +12,8 @@ defmodule OpgewektAgent.Control.Ev do
     * **When a window starts** a plugged-in car that doesn't charge (and
       isn't full) is started. First the current is set, then the switch.
     * **In a window** the car charges until the window ends or it has the
-      window's energy (`energy_wh`, measured from the charger's power, or
-      its current), then it is stopped. A car stopped by hand in a window
+      window's energy (`energy_wh`, measured from the charger's current,
+      or its power), then it is stopped. A car stopped by hand in a window
       the box started isn't started again in that window.
     * **Ignoring the schedule** (`follow: false`): the box never stops the
       car; the car charges whenever it is plugged in, until it is full. A
@@ -23,7 +23,9 @@ defmodule OpgewektAgent.Control.Ev do
 
   No stop-and-go: sessions start and stop only at those moments, and never
   a new command within a minute of the last one (the charger's state takes
-  a while to follow).
+  a while to follow). A car that still reports charging after a stop gets
+  the next stop only after 5 minutes: cars controlled through their cloud
+  can take minutes to follow.
 
   **Current** while charging: the plan's current when it plans charging
   now (otherwise the maximum; with the schedule ignored, the current the
@@ -38,12 +40,16 @@ defmodule OpgewektAgent.Control.Ev do
   @volts 230
   @write_every_s 60
   @settle_s 60
+  # A car that still charges after a stop (its cloud connection can take
+  # minutes to follow) gets the next stop only after this long
+  @stop_again_s 300
   @charging ~w(charging starting)
   @unplugged [nil, "disconnected", "unavailable", "unknown"]
 
   defstruct session: nil,
             last_write_at: nil,
             last_command_at: nil,
+            last_command: nil,
             stopped_by_box: false,
             window: nil,
             last_at: nil
@@ -89,12 +95,18 @@ defmodule OpgewektAgent.Control.Ev do
            | session: %{by_box: true, limit_a: wanted_a(state, input)},
              stopped_by_box: false,
              last_write_at: input.now,
-             last_command_at: input.now
+             last_command_at: input.now,
+             last_command: :start
          }, [{:set_current, amps}, :start]}
 
       reason = stop_reason(state, input, window, charging?) ->
-        {%{state | session: nil, stopped_by_box: true, last_command_at: input.now},
-         [{:stop, reason}]}
+        {%{
+           state
+           | session: nil,
+             stopped_by_box: true,
+             last_command_at: input.now,
+             last_command: :stop
+         }, [{:stop, reason}]}
 
       charging? ->
         adjust_current(state, input)
@@ -201,7 +213,7 @@ defmodule OpgewektAgent.Control.Ev do
   end
 
   defp stop_reason(state, %{schedule: %{follow: true}} = input, window, true = _charging?) do
-    if input.has_switch and settled?(state, input.now) do
+    if input.has_switch and settled?(state, input.now, :stop) do
       cond do
         window && energy_reached?(state, window) -> "energy_reached"
         window -> nil
@@ -213,8 +225,14 @@ defmodule OpgewektAgent.Control.Ev do
 
   defp stop_reason(_state, _input, _window, _charging?), do: nil
 
-  defp settled?(%{last_command_at: nil}, _now), do: true
-  defp settled?(%{last_command_at: at}, now), do: DateTime.diff(now, at) >= @settle_s
+  defp settled?(state, now, command \\ :start)
+
+  defp settled?(%{last_command_at: nil}, _now, _command), do: true
+
+  defp settled?(%{last_command_at: at, last_command: last}, now, command) do
+    wait = if last == :stop and command == :stop, do: @stop_again_s, else: @settle_s
+    DateTime.diff(now, at) >= wait
+  end
 
   # The current the session wants before the cap: the plan's when it plans
   # charging now; with the schedule ignored, what the session started with
@@ -264,11 +282,12 @@ defmodule OpgewektAgent.Control.Ev do
 
   defp budget_a(input), do: input.max_a
 
-  # The car's power: the charger's reading, else its current, else nothing
-  defp car_w(%{car_w: watts}) when is_number(watts), do: max(watts, 0)
-
+  # The car's power: from its current (in amps, finer than chargers that
+  # report power in whole kW), else the charger's power, else nothing
   defp car_w(%{actual_a: amps, phases: phases}) when is_number(amps),
-    do: amps * @volts * phases
+    do: max(amps, 0) * @volts * phases
+
+  defp car_w(%{car_w: watts}) when is_number(watts), do: max(watts, 0)
 
   defp car_w(_input), do: 0
 
