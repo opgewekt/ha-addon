@@ -122,4 +122,34 @@ defmodule OpgewektAgent.Control.DecisionTest do
     assert %{mode: "normal", reason: "unsupported"} =
              Decision.decide(input(slot: charge, modes: ~w(normal)))
   end
+
+  describe "charging to a grid target" do
+    defp charge,
+      do: slot(%{"allow_grid_charge" => true, "soc_target_pct" => 90.0, "max_discharge_w" => 0.0})
+
+    test "charges next to a house that a fixed charge wouldn't fit beside" do
+      # House 1.5 kW: a fixed 2.6 kW charge would make 4.1 kW, over the cap
+      busy = [slot: charge(), idle_grid_w: 1_500.0]
+      assert %{mode: "hold_discharge", reason: "peak_guard"} = Decision.decide(input(busy))
+
+      assert %{mode: "charge", reason: "plan"} =
+               Decision.decide(input(busy ++ [grid_target: true]))
+    end
+
+    test "the target is the room left in the quarter hour, never more than the cap" do
+      # 4 kW cap: 960 Wh per quarter hour, 3840 W
+      assert Decision.charge_target_w(input([])) == 3_840.0
+      # Half the quarter left, 600 Wh used: 360 Wh in 0.125 h
+      assert Decision.charge_target_w(input(used_wh: 600.0, remaining_h: 0.125)) == 2_880.0
+      # Little imported so far: still no more than the cap
+      assert Decision.charge_target_w(input(used_wh: 0.0, remaining_h: 0.1)) == 3_840.0
+      assert Decision.charge_target_w(input(used_wh: 1_000.0)) == 0
+    end
+
+    test "steps down when the target leaves the battery nothing: the car takes the room" do
+      # House and car 3.7 kW under a 3.84 kW target: less than 200 W left
+      car = [slot: charge(), idle_grid_w: 3_700.0, grid_target: true]
+      assert %{mode: "hold_discharge", reason: "peak_guard"} = Decision.decide(input(car))
+    end
+  end
 end

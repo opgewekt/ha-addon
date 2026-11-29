@@ -79,7 +79,7 @@ defmodule OpgewektAgent.Control do
       status: Keyword.get(opts, :status, Status),
       state_fun: Keyword.get(opts, :state_fun, &OpgewektAgent.HA.state/1),
       available_fun: Keyword.get(opts, :available_fun, &OpgewektAgent.HA.available?/0),
-      activate: Keyword.get(opts, :activate, &OpgewektAgent.HA.activate/1),
+      activate: Keyword.get(opts, :activate, &OpgewektAgent.HA.activate/2),
       set_number: Keyword.get(opts, :set_number, &OpgewektAgent.HA.set_number/2),
       switch: Keyword.get(opts, :switch, &OpgewektAgent.HA.switch/2),
       ev: %Ev{},
@@ -93,6 +93,8 @@ defmodule OpgewektAgent.Control do
       # The mode the box set (nil: it hasn't touched the battery)
       applied: nil,
       written_at: nil,
+      # The grid target last written with charge (a grid-target battery)
+      written_grid_w: nil,
       decision: nil,
       edge_mode: nil,
       grid_seen_at: now,
@@ -202,7 +204,8 @@ defmodule OpgewektAgent.Control do
           remaining_h: Budget.remaining_h(state.budget, now),
           idle_grid_w: idle_estimate,
           charge_w: state.charge_w,
-          modes: battery.modes
+          modes: battery.modes,
+          grid_target: battery.grid_target
         }
 
         {decision, stability} =
@@ -212,6 +215,8 @@ defmodule OpgewektAgent.Control do
             state.budget.quarter_start,
             now
           )
+
+        decision = Map.put(decision, :grid_w, grid_target_w(decision, battery, input))
 
         paused? = battery.asset["id"] in state.paused
 
@@ -237,12 +242,26 @@ defmodule OpgewektAgent.Control do
               into: %{},
               do: {mode, entity}
 
-        %{asset: asset, entities: modes, modes: Map.keys(modes)}
+        %{
+          asset: asset,
+          entities: modes,
+          modes: Map.keys(modes),
+          grid_target: get_in(asset, ["specs", "charges_to_grid_target"]) == true
+        }
       end
     end)
   end
 
   defp battery(_config), do: nil
+
+  # The grid import to hold while charging a grid-target battery: what the
+  # rest of the quarter hour allows under the cap; nil otherwise (a fixed
+  # charge script gets no target)
+  defp grid_target_w(%{mode: "charge"}, %{grid_target: true}, %{cap_w: cap} = input)
+       when is_number(cap),
+       do: round(Decision.charge_target_w(input))
+
+  defp grid_target_w(_decision, _battery, _input), do: nil
 
   defp grid_reading(config, state) do
     if state.available_fun.() do
@@ -522,7 +541,10 @@ defmodule OpgewektAgent.Control do
 
   defp apply_mode(%{control: "dry_run"} = state, %{mode: mode} = decision, _battery, _now) do
     if mode != state.applied do
-      Logger.info("dry_run: would put the battery in #{mode} (#{decision.reason})")
+      Logger.info(
+        "dry_run: would put the battery in #{mode}#{target_text(decision)} (#{decision.reason})"
+      )
+
       record(state, "battery_mode_changed", mode_payload(state.applied, decision, true), "info")
     end
 
@@ -538,11 +560,17 @@ defmodule OpgewektAgent.Control do
       mode != "normal" and not is_nil(state.written_at) and
         DateTime.diff(now, state.written_at) >= @keepalive_s
 
+    # A grid target that moved (the quarter hour's room changed) is written
+    # at once, not only with the keep-alive
+    target_moved? =
+      is_number(decision[:grid_w]) and
+        (is_nil(state.written_grid_w) or abs(decision.grid_w - state.written_grid_w) >= 250)
+
     cond do
       untouched? ->
         state
 
-      changed? or keepalive? ->
+      changed? or keepalive? or target_moved? ->
         write(state, mode, decision, battery, now, changed?)
 
       true ->
@@ -557,10 +585,10 @@ defmodule OpgewektAgent.Control do
     restore = if mode == "normal", do: nil, else: %{"entity_id" => battery.entities["normal"]}
     :ok = Store.put(state.store, :restore, restore)
 
-    case state.activate.(entity) do
+    case run_mode(state, entity, decision[:grid_w]) do
       :ok ->
         if changed? do
-          Logger.info("Battery in #{mode} (#{decision.reason})")
+          Logger.info("Battery in #{mode}#{target_text(decision)} (#{decision.reason})")
 
           record(
             state,
@@ -570,7 +598,7 @@ defmodule OpgewektAgent.Control do
           )
         end
 
-        %{state | applied: mode, written_at: now}
+        %{state | applied: mode, written_at: now, written_grid_w: decision[:grid_w]}
 
       {:error, reason} ->
         Logger.error("Can't put the battery in #{mode}: #{inspect(reason)}")
@@ -578,8 +606,26 @@ defmodule OpgewektAgent.Control do
     end
   end
 
+  # A mode script with the grid target as its field `grid_w`, when there is
+  # one
+  defp run_mode(state, entity, grid_w) do
+    variables = if is_number(grid_w), do: %{"grid_w" => grid_w}, else: %{}
+
+    if is_function(state.activate, 2),
+      do: state.activate.(entity, variables),
+      else: state.activate.(entity)
+  end
+
+  defp target_text(%{grid_w: grid_w}) when is_number(grid_w),
+    do: " to a grid target of #{grid_w} W"
+
+  defp target_text(_decision), do: ""
+
   defp mode_payload(from, decision, dry_run?) do
     %{"from" => from, "to" => decision.mode, "reason" => decision.reason, "dry_run" => dry_run?}
+    |> then(
+      &if(is_number(decision[:grid_w]), do: Map.put(&1, "grid_w", decision.grid_w), else: &1)
+    )
   end
 
   ## Events and status
@@ -640,7 +686,11 @@ defmodule OpgewektAgent.Control do
     status(state, %{
       control: state.control,
       edge_mode: decision.edge_mode,
-      battery_mode: decision.mode,
+      battery_mode:
+        if(is_number(decision[:grid_w]),
+          do: "#{decision.mode} (grid #{decision.grid_w} W)",
+          else: decision.mode
+        ),
       battery_reason: decision.reason,
       quarter_import_wh: round(input.used_wh),
       quarter_limit_wh: if(is_number(input.cap_w), do: round(Budget.limit_wh(input.cap_w)))
