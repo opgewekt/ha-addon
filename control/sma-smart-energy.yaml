@@ -9,6 +9,22 @@
 # MIT License, Copyright (c) evcc.io). Values are 32-bit, written as two
 # 16-bit registers, high word first (function code 0x10).
 #
+# Charging holds a grid import target instead of a fixed power: the
+# inverter keeps the grid at the target (CmpBMS.GridWSpt, negative =
+# import; tested on the trial house 2026-11-29: -3000 held the grid at
+# 2982-2996 W), so the house and the car go first and the battery charges
+# with the rest. The add-on passes the target as `grid_w`: what the rest
+# of the quarter hour allows under the maximum grid import. Set "Charges
+# to a grid target" in the battery's specs in the Opgewekt portal, so the
+# add-on knows.
+#
+# Only write-only control registers are written (40236, 40793-40801): SMA
+# allows writing those cyclically, and the add-on repeats them every 30 s
+# (they lapse after about a minute). Never add the RW parameters to these
+# scripts (for example 40210, 40073, 41193, 41195, 41215): they are stored
+# in flash, and writing them cyclically destroys it (SMA Modbus Technical
+# Information, section 2).
+#
 # Before installing:
 #   - Modbus TCP server switched on in the inverter (port 502).
 #   - "Forecast-based charging" switched off in the SMA portal.
@@ -66,6 +82,8 @@ script:
         description: "CmpBMS.BatDschMinW, minimum discharge power (W)"
       discharge_max_w:
         description: "CmpBMS.BatDschMaxW, maximum discharge power (W)"
+      grid_setpoint_w:
+        description: "CmpBMS.GridWSpt, grid exchange target (W, negative = import); 0 when left out"
     variables:
       slave: 3 # the inverter's Modbus unit id
     sequence:
@@ -104,7 +122,8 @@ script:
           hub: opgewekt_sma
           slave: "{{ slave }}"
           address: 40801 # CmpBMS.GridWSpt, grid exchange set-point
-          value: [0, 0]
+          # Signed 32 bit: a negative value as its two's complement
+          value: "{% set v = (grid_setpoint_w | default(0) | int) % 4294967296 %}{{ [v // 65536, v % 65536] }}"
 
   # The inverter decides (self-consumption), within the battery's limits
   opgewekt_battery_normal:
@@ -134,19 +153,28 @@ script:
           discharge_min_w: 0
           discharge_max_w: 0
 
-  # Charges from the grid at a fixed power
+  # Charges from the grid up to a grid import target: the inverter holds the
+  # grid at `grid_w`, the house and the car go first, the battery takes the
+  # rest. No discharging: when the house alone takes more than the target,
+  # the add-on steps down to another mode
   opgewekt_battery_charge:
     alias: "Opgewekt: battery charge from the grid"
-    description: "Charges the battery from the grid."
+    description: "Charges the battery from the grid, holding the grid import at a target."
     mode: queued
+    fields:
+      grid_w:
+        description: "Grid import to hold (W); set by the add-on"
+        example: 3840
     sequence:
       - action: script.opgewekt_sma_battery_write
         data:
-          op_mode: 2289
-          charge_min_w: &grid_charge_w 2500 # grid charging power (W)
-          charge_max_w: *grid_charge_w
+          op_mode: 2424
+          charge_min_w: 0
+          charge_max_w: *max_charge_w
           discharge_min_w: 0
           discharge_max_w: 0
+          # Without a target (a commissioning test): 2500 W from the grid
+          grid_setpoint_w: "{{ -(grid_w | default(2500) | int) }}"
 
   # No charging (solar goes to the house and the grid); discharging stays
   # allowed

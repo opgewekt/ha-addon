@@ -78,8 +78,9 @@ defmodule OpgewektAgent.ControlTest do
          status: nil,
          state_fun: state_fun,
          available_fun: fn -> true end,
-         activate: fn entity ->
+         activate: fn entity, variables ->
            send(test_pid, {:activated, entity})
+           if variables != %{}, do: send(test_pid, {:variables, entity, variables})
            :ok
          end,
          clock: fn -> Agent.get(house, & &1.now) end,
@@ -149,6 +150,58 @@ defmodule OpgewektAgent.ControlTest do
     Control.resume(control, "bat")
     Control.tick(control)
     assert_received {:activated, "script.charge"}
+  end
+
+  test "a grid-target battery charges to the room under the cap, beside a busy house", c do
+    config =
+      update_in(config(), ["payload", "assets"], fn [meter, battery] ->
+        [meter, Map.put(battery, "specs", %{"charges_to_grid_target" => true})]
+      end)
+
+    :ok = Store.put(c.store, :config, config)
+    :ok = Store.put(c.store, :plan, plan())
+    # Idle house 1.5 kW: a fixed 2.6 kW charge wouldn't fit under 4 kW
+    c.set.(grid: 1_500, charge: 0)
+    control = c.start.("on")
+
+    assert %{mode: "charge", grid_w: 3_840} = Control.tick(control)
+    assert_received {:activated, "script.charge"}
+    assert_received {:variables, "script.charge", %{"grid_w" => 3_840}}
+
+    # The inverter holds 3.84 kW; the target stays, so only the keep-alive
+    c.set.(grid: 3_840, charge: 2_340)
+    c.later.(10)
+    Control.tick(control)
+    refute_received {:activated, _}
+    c.later.(25)
+    Control.tick(control)
+    assert_received {:variables, "script.charge", %{"grid_w" => 3_840}}
+
+    # The house takes more than the inverter can absorb (5 kW for 4 minutes):
+    # the room left in the quarter hour shrinks, and the target with it
+    c.set.(grid: 5_000, charge: 2_340)
+
+    for _ <- 1..24 do
+      c.later.(10)
+      Control.tick(control)
+    end
+
+    assert %{mode: "charge", grid_w: target} = Control.tick(control)
+    assert target < 3_500
+
+    written =
+      Stream.repeatedly(fn ->
+        receive do
+          {:variables, "script.charge", %{"grid_w" => w}} -> w
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.take_while(& &1)
+
+    assert written != []
+    assert List.last(written) < 3_600
+    assert written == Enum.sort(written, :desc)
   end
 
   test "dry_run decides and records, but writes nothing", c do

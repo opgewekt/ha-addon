@@ -79,18 +79,22 @@ defmodule OpgewektAgent.HA do
   @doc """
   Runs a script or presses a button: a battery mode (brief 13.5). A script
   is called as its own service, so the call waits until it has finished
-  and reports its errors.
+  and reports its errors. `variables` go to a script as its fields (for
+  example the grid target of the charge mode); a button ignores them.
   """
-  @spec activate(String.t()) :: :ok | {:error, term()}
-  def activate("script." <> object_id), do: call_service("script", object_id)
+  @spec activate(String.t(), map()) :: :ok | {:error, term()}
+  def activate(entity_id, variables \\ %{})
 
-  def activate("button." <> _ = entity_id),
+  def activate("script." <> object_id, variables),
+    do: call_service("script", object_id, %{}, variables)
+
+  def activate("button." <> _ = entity_id, _variables),
     do: call_service("button", "press", %{"entity_id" => entity_id})
 
-  def activate("input_button." <> _ = entity_id),
+  def activate("input_button." <> _ = entity_id, _variables),
     do: call_service("input_button", "press", %{"entity_id" => entity_id})
 
-  def activate(entity_id), do: {:error, {:not_activatable, entity_id}}
+  def activate(entity_id, _variables), do: {:error, {:not_activatable, entity_id}}
 
   @doc "Sets a `number` or `input_number` entity."
   @spec set_number(String.t(), number()) :: :ok | {:error, term()}

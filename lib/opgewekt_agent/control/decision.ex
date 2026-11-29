@@ -26,6 +26,13 @@ defmodule OpgewektAgent.Control.Decision do
   6. Modes the battery doesn't have fall back: `charge` → `hold_discharge` →
      `normal`, `discharge` → `hold_charge` → `normal`.
 
+  **Charging to a grid target** (`:grid_target`, a battery whose `charge`
+  mode holds the grid import at a target, such as SMA's `GridWSpt`): the
+  box sets the target to what the rest of the quarter hour allows under the
+  cap (`charge_target_w/1`); the house and the car go first and the
+  battery takes the rest. Such a `charge` fits as long as that leaves the
+  battery at least 200 W; otherwise it steps down like a fixed `charge`.
+
   Input map:
 
     * `:readings_ok` - grid power and charge are current
@@ -37,6 +44,7 @@ defmodule OpgewektAgent.Control.Decision do
       (grid power minus battery power)
     * `:charge_w` - grid charging power of the `charge` mode
     * `:modes` - the battery's mapped modes (with `"normal"`)
+    * `:grid_target` - whether `charge` holds a grid target (optional)
 
   Returns `%{mode:, edge_mode:, reason:}`; `reason` explains the mode
   (`plan`, `no_plan`, `readings_missing`, `min_soc`, `peak_guard`,
@@ -119,8 +127,32 @@ defmodule OpgewektAgent.Control.Decision do
     before ++ Enum.take(rest, 1)
   end
 
+  @min_target_charge_w 200
+
+  @doc """
+  The grid import the rest of the quarter hour allows under the cap, in W:
+  the target for a battery that charges to a grid target. Never more than
+  the cap itself (with its margin): room left over earlier in the quarter
+  isn't spent at once.
+  """
+  @spec charge_target_w(map()) :: number()
+  def charge_target_w(%{cap_w: cap} = input) when is_number(cap) do
+    limit = Budget.limit_wh(cap)
+
+    if input.remaining_h > 0.002,
+      do: max(min((limit - input.used_wh) / input.remaining_h, limit * 4), 0),
+      else: limit * 4
+  end
+
+  def charge_target_w(_input), do: 0
+
   # Whether the quarter hour stays under the cap if the rest of it is in
-  # this mode. In normal the inverter keeps the grid near zero
+  # this mode. In normal the inverter keeps the grid near zero. A charge to
+  # a grid target stays under it by construction; it fits while the target
+  # leaves the battery something to charge
+  defp fits?("charge", %{grid_target: true} = input, _limit),
+    do: charge_target_w(input) >= max(input.idle_grid_w, 0) + @min_target_charge_w
+
   defp fits?(mode, input, limit),
     do: input.used_wh + grid_w(mode, input) * input.remaining_h <= limit
 

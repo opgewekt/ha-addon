@@ -29,7 +29,12 @@ ready-made configuration per inverter family, to put in Home Assistant's
 
 | File | Inverter | Modes |
 |------|----------|-------|
-| `control/sma-smart-energy.yaml` | SMA Sunny Tripower Smart Energy (hybrid), Modbus TCP | normal, hold_discharge, charge, hold_charge |
+| `control/sma-smart-energy.yaml` | SMA Sunny Tripower Smart Energy (hybrid), Modbus TCP | normal, hold_discharge, charge (to a grid target), hold_charge |
+
+A `charge` script that holds a grid import target takes it as the field
+`grid_w` (W); the add-on passes it when the battery's specs have
+`charges_to_grid_target` set, and resends it with the keep-alive and when
+it moves by 250 W or more. Other charge scripts are run without fields.
 
 The scripts are named `script.opgewekt_*`; only scripts with that prefix
 are reported in the inventory. Writing tests (`battery_modes`) and, later,
