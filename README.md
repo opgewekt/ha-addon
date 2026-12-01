@@ -80,8 +80,9 @@ open http://localhost:8099        # the status page with the claim code
 | `OpgewektAgent.Platform.Registration` | `POST /api/boxes/register` with the provisioning secret |
 | `OpgewektAgent.Platform.Session` | The box protocol, pure (what to send, store, show) |
 | `OpgewektAgent.Platform.Link` | The Phoenix Channels connection (Slipstream), heartbeats, retries |
-| `OpgewektAgent.HA` | Home Assistant's websocket API: states (live), registries, the inventory |
+| `OpgewektAgent.HA` | Home Assistant's websocket API: states (live), registries, the inventory and updates |
 | `OpgewektAgent.HA.Inventory` | Which entities are reported to the platform (energy-related only) |
+| `OpgewektAgent.HA.Updates` | Home Assistant's `update.*` entities (Core, OS, add-ons, firmware) for the platform's version history |
 | `OpgewektAgent.HA.Reading` | Home Assistant states to platform units (scale, invert); missing is never 0 |
 | `OpgewektAgent.Status`, `.Status.Page` | The status page through Home Assistant ingress (port 8099) |
 

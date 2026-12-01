@@ -31,6 +31,11 @@ a wrong secret).
 - While someone has the installation's overview open in the portal: the
   current power of the mapped devices (and the battery level) every 2
   seconds, for the live energy flow. These aren't stored.
+- What Home Assistant can update: Home Assistant itself, the operating
+  system, the Supervisor, the add-ons, HACS repositories and device
+  firmware, with the version installed and the newest one. Opgewekt keeps a
+  history of the installed versions, to trace when a problem began. It
+  doesn't install anything.
 - Events for the installation's activity log: the add-on starting, Home
   Assistant being unreachable for over a minute, and a mapped entity
   without a value for over a minute (and when each is back).

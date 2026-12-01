@@ -89,6 +89,20 @@ defmodule OpgewektAgent.Platform.LinkTest do
     assert %{"version" => 2, "payload" => %{"schema" => 1}} = Store.get(store, :config)
   end
 
+  test "a linked box sends Home Assistant's updates on join and when they change", c do
+    report = %{hash: "h1", updates: [%{"entity_id" => "update.home_assistant_core_update"}]}
+    :persistent_term.put({__MODULE__, :updates}, report)
+    client = c.start_link.(updates_fun: fn -> :persistent_term.get({__MODULE__, :updates}) end)
+    accept_connect(client)
+    assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+    assert_push("box:box-1", "updates", %{"hash" => "h1", "updates" => [_]})
+
+    :persistent_term.put({__MODULE__, :updates}, %{report | hash: "h2"})
+    send(client, {:home_assistant, :updates_changed})
+    assert_push("box:box-1", "updates", %{"hash" => "h2"})
+  end
+
   test "a released box forgets everything and registers again",
        %{store: store, status: status} = c do
     client = c.start_link.([])

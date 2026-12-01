@@ -39,7 +39,7 @@ defmodule OpgewektAgent.Platform.Link do
   `:status`, `:registration` (a module with `register/3`), `:serial_files`,
   `:telemetry` and `:events` (their servers, nil for none), `:reply_timeout_ms`,
   `:state_fun` and `:available_fun` (Home Assistant, for live readings and
-  tests), `:activate` (runs a mode script, default `OpgewektAgent.HA.activate/1`),
+  tests), `:updates_fun` (Home Assistant's update entities), `:activate` (runs a mode script, default `OpgewektAgent.HA.activate/1`),
   `:task_supervisor`, `:mode_test` (timings for `BatteryModes`),
   `:test_mode` (Slipstream's test mode, see `Slipstream.SocketTest`) and
   `:name`.
@@ -73,6 +73,7 @@ defmodule OpgewektAgent.Platform.Link do
         reply_timeout_ms: Keyword.get(opts, :reply_timeout_ms, @reply_timeout_ms),
         state_fun: Keyword.get(opts, :state_fun, &OpgewektAgent.HA.state/1),
         available_fun: Keyword.get(opts, :available_fun, &OpgewektAgent.HA.available?/0),
+        updates_fun: Keyword.get(opts, :updates_fun, &OpgewektAgent.HA.updates/0),
         # Live readings while someone watches: until (monotonic ms), every (ms)
         live_until: nil,
         live_interval: 2_000,
@@ -395,13 +396,14 @@ defmodule OpgewektAgent.Platform.Link do
     end
   end
 
-  # Home Assistant's states arrived, or its inventory changed
+  # Home Assistant's states arrived, or its inventory or updates changed
   def handle_info({:home_assistant, event}, socket)
-      when event in [:ha_ready, :inventory_changed] do
+      when event in [:ha_ready, :inventory_changed, :updates_changed] do
     socket = if event == :ha_ready, do: restore_device(socket), else: socket
+    action = if event == :updates_changed, do: :send_updates, else: :send_inventory
 
     if socket.assigns.session && joined?(socket, Session.topic(socket.assigns.session)),
-      do: {:noreply, perform(socket, [:send_inventory])},
+      do: {:noreply, perform(socket, [action])},
       else: {:noreply, socket}
   end
 
@@ -526,6 +528,23 @@ defmodule OpgewektAgent.Platform.Link do
 
           nil ->
             # Sent once Home Assistant's states arrive (:ha_ready)
+            socket
+        end
+
+      _ ->
+        socket
+    end
+  end
+
+  defp perform_one(:send_updates, socket) do
+    case socket.assigns.session do
+      %Session{site_id: site_id} when is_binary(site_id) ->
+        case socket.assigns.updates_fun.() do
+          %{hash: hash, updates: updates} ->
+            perform_one({:push, "updates", %{"hash" => hash, "updates" => updates}}, socket)
+
+          nil ->
+            # Sent once they settle (:updates_changed)
             socket
         end
 
