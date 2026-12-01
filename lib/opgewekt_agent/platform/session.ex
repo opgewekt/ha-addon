@@ -13,6 +13,7 @@ defmodule OpgewektAgent.Platform.Session do
     * `{:status, map}` - update the status page
     * `{:log, level, text}` - log a line
     * `:send_inventory` - send Home Assistant's inventory, if it has one
+    * `:send_updates` - send Home Assistant's update entities, once settled
     * `:deliver` - send buffered telemetry and events (the box is linked)
     * `{:live, interval_ms, duration_ms}` - send live readings every
       `interval_ms` for the next `duration_ms`
@@ -52,6 +53,7 @@ defmodule OpgewektAgent.Platform.Session do
           | {:status, map()}
           | {:log, :info | :warning | :error, String.t()}
           | :send_inventory
+          | :send_updates
           | :deliver
           | {:live, pos_integer(), pos_integer()}
           | {:run_reading_test, map()}
@@ -104,7 +106,7 @@ defmodule OpgewektAgent.Platform.Session do
   end
 
   @doc """
-  Handles the join reply. A claimed box sends its inventory; an unclaimed
+  Handles the join reply. A claimed box sends its inventory and updates; an unclaimed
   box renews its claim code when it has none or it expires soon.
   """
   @spec joined(t(), map(), DateTime.t()) :: {t(), [action()]}
@@ -117,7 +119,7 @@ defmodule OpgewektAgent.Platform.Session do
        {:log, :info, "Connected to the platform" <> linked(session)}
      ] ++
        renew_claim(session, now) ++
-       if(session.site_id, do: [:send_inventory, :deliver], else: [])}
+       if(session.site_id, do: [:send_inventory, :send_updates, :deliver], else: [])}
   end
 
   defp linked(%__MODULE__{site_id: nil}), do: ", not linked to an installation yet"
@@ -170,6 +172,7 @@ defmodule OpgewektAgent.Platform.Session do
        {:status, %{site_id: site_id, claim: nil}},
        {:log, :info, "Linked to installation #{site_id}"},
        :send_inventory,
+       :send_updates,
        :deliver
      ]}
   end
@@ -250,7 +253,7 @@ defmodule OpgewektAgent.Platform.Session do
   end
 
   def handle(session, "inventory_request", _payload),
-    do: {session, [{:log, :info, "Inventory requested"}, :send_inventory]}
+    do: {session, [{:log, :info, "Inventory requested"}, :send_inventory, :send_updates]}
 
   def handle(session, "released", _payload),
     do: {session, [{:log, :warning, "Released by the platform; registering again"}, :reregister]}

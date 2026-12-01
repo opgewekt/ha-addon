@@ -10,26 +10,37 @@ defmodule OpgewektAgent.HA do
   restarts, and sends a ping every 30 s.
 
   States are kept in an ETS table, so readers (telemetry, control) don't
-  wait for this process. `state/1` and `inventory/0` are the public API.
-  When the first full set of states has arrived, and whenever the
-  inventory changes, `OpgewektAgent.Platform.Link` is told.
+  wait for this process. `state/1`, `inventory/0` and `updates/0` are the
+  public API. When the first full set of states has arrived, and whenever
+  the inventory or the updates change, `OpgewektAgent.Platform.Link` is
+  told.
+
+  Updates (`OpgewektAgent.HA.Updates`) follow the `update.*` entities as
+  they change, but are only reported once they have been quiet for
+  `:updates_settle_ms` (15 s): while Home Assistant starts, entities appear
+  one by one, and a report made halfway would look like removed add-ons.
+  The entity registry is read again (debounced) when it changes, so a new
+  add-on gets its integration.
   """
   use GenServer
 
   require Logger
 
-  alias OpgewektAgent.HA.Inventory
+  alias OpgewektAgent.HA.{Inventory, Updates}
   alias OpgewektAgent.Status
 
   @table __MODULE__.States
   @backoff_ms [1_000, 2_000, 5_000, 10_000, 30_000]
   @ping_ms 30_000
+  @updates_settle_ms 15_000
+  @registry_refresh_ms 5_000
 
   # Command ids for the replies we wait for
   @get_states 1
   @subscribe 2
   @entity_registry 3
   @device_registry 4
+  @subscribe_registry 5
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -60,6 +71,17 @@ defmodule OpgewektAgent.HA do
   @spec inventory() :: map() | nil
   def inventory do
     GenServer.call(__MODULE__, :inventory)
+  catch
+    :exit, _ -> nil
+  end
+
+  @doc """
+  The update entities (`%{hash:, updates:}`), or nil until they have settled
+  after Home Assistant's states arrived.
+  """
+  @spec updates() :: map() | nil
+  def updates do
+    GenServer.call(__MODULE__, :updates)
   catch
     :exit, _ -> nil
   end
@@ -145,6 +167,12 @@ defmodule OpgewektAgent.HA do
       entity_registry: %{},
       device_registry: %{},
       inventory: nil,
+      # Updates as they are now, and as last settled (reported)
+      updates: nil,
+      settled_updates: nil,
+      updates_timer: nil,
+      updates_settle_ms: Keyword.get(opts, :updates_settle_ms, @updates_settle_ms),
+      registry_timer: nil,
       # Service calls waiting for their result: id => {from, timer}
       calls: %{}
     }
@@ -161,6 +189,7 @@ defmodule OpgewektAgent.HA do
 
   @impl true
   def handle_call(:inventory, _from, state), do: {:reply, state.inventory, state}
+  def handle_call(:updates, _from, state), do: {:reply, state.settled_updates, state}
   def handle_call(:version, _from, state), do: {:reply, state.version, state}
 
   def handle_call(
@@ -211,6 +240,27 @@ defmodule OpgewektAgent.HA do
       {nil, _calls} ->
         {:noreply, state}
     end
+  end
+
+  # The update entities were quiet long enough: report them if they changed
+  def handle_info(:updates_settled, state) do
+    state = %{state | updates_timer: nil}
+
+    if state.updates &&
+         state.updates.hash != (state.settled_updates && state.settled_updates.hash) do
+      notify(:updates_changed)
+      {:noreply, %{state | settled_updates: state.updates}}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info(:refresh_registry, state) do
+    {:noreply,
+     send_command(%{state | registry_timer: nil}, %{
+       "id" => @entity_registry,
+       "type" => "config/entity_registry/list"
+     })}
   end
 
   def handle_info(:ping, %{websocket: nil} = state), do: {:noreply, state}
@@ -334,6 +384,11 @@ defmodule OpgewektAgent.HA do
       "type" => "subscribe_events",
       "event_type" => "state_changed"
     })
+    |> send_command(%{
+      "id" => @subscribe_registry,
+      "type" => "subscribe_events",
+      "event_type" => "entity_registry_updated"
+    })
     |> send_command(%{"id" => @entity_registry, "type" => "config/entity_registry/list"})
     |> send_command(%{"id" => @device_registry, "type" => "config/device_registry/list"})
   end
@@ -350,14 +405,14 @@ defmodule OpgewektAgent.HA do
     :ets.insert(@table, Enum.map(states, &{&1["entity_id"], compact(&1)}))
     first? = not state.synced?
     set_available(true)
-    state = %{state | synced?: true} |> refresh_inventory()
+    state = %{state | synced?: true} |> refresh_inventory() |> refresh_updates()
     if first?, do: notify(:ha_ready)
     state
   end
 
   defp handle_message(%{"id" => @entity_registry, "success" => true, "result" => entries}, state) do
     registry = Map.new(entries, &{&1["entity_id"], Map.take(&1, ["platform", "device_id"])})
-    refresh_inventory(%{state | entity_registry: registry})
+    %{state | entity_registry: registry} |> refresh_inventory() |> refresh_updates()
   end
 
   defp handle_message(%{"id" => @device_registry, "success" => true, "result" => devices}, state) do
@@ -390,15 +445,26 @@ defmodule OpgewektAgent.HA do
     %{state | calls: calls}
   end
 
+  # An entity was added, changed or removed in the registry: read it again
+  # (once, after a quiet moment)
+  defp handle_message(%{"type" => "event", "id" => @subscribe_registry}, state) do
+    if state.registry_timer,
+      do: state,
+      else: %{
+        state
+        | registry_timer: Process.send_after(self(), :refresh_registry, @registry_refresh_ms)
+      }
+  end
+
   defp handle_message(%{"type" => "event", "event" => %{"data" => data}}, state) do
     case data do
       %{"entity_id" => entity_id, "new_state" => nil} ->
         :ets.delete(@table, entity_id)
-        state
+        maybe_refresh_updates(state, entity_id)
 
       %{"entity_id" => entity_id, "new_state" => new_state} ->
         :ets.insert(@table, {entity_id, compact(new_state)})
-        state
+        maybe_refresh_updates(state, entity_id)
 
       _ ->
         state
@@ -417,6 +483,27 @@ defmodule OpgewektAgent.HA do
 
     if state.inventory && state.inventory.hash != inventory.hash, do: notify(:inventory_changed)
     %{state | inventory: inventory}
+  end
+
+  defp maybe_refresh_updates(state, "update." <> _), do: refresh_updates(state)
+  defp maybe_refresh_updates(state, _entity_id), do: state
+
+  defp refresh_updates(%{synced?: false} = state), do: state
+
+  defp refresh_updates(state) do
+    states = :ets.match_object(@table, {:_, :_}) |> Enum.map(&elem(&1, 1))
+    updates = Updates.build(states, state.entity_registry)
+
+    unchanged? = state.updates != nil and state.updates.hash == updates.hash
+
+    if unchanged? and state.settled_updates != nil do
+      state
+    else
+      # Wait until they stop changing
+      if state.updates_timer, do: Process.cancel_timer(state.updates_timer)
+      timer = Process.send_after(self(), :updates_settled, state.updates_settle_ms)
+      %{state | updates: updates, updates_timer: timer}
+    end
   end
 
   # Tells the platform link, if it runs
