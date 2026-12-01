@@ -179,4 +179,27 @@ defmodule OpgewektAgent.Platform.SessionTest do
   test "unknown messages are ignored", %{session: session} do
     assert {^session, [{:log, :warning, _}]} = Session.handle(session, "launch_rockets", %{})
   end
+
+  test "runs one backup at a time and reports failures", %{session: session} do
+    run = %{"backup_id" => "b1", "password" => "P"}
+    {session, actions} = Session.handle(session, "backup_run", run)
+    assert [{"backup_started", %{"backup_id" => "b1"}}] = pushes(actions)
+    assert {:run_backup, ^run} = List.last(actions)
+
+    # Sent again after a reconnect: carries on
+    assert {^session, []} = Session.handle(session, "backup_run", run)
+
+    {_session, actions} = Session.handle(session, "backup_run", %{run | "backup_id" => "b2"})
+    assert [{"backup_failed", %{"backup_id" => "b2", "reason" => "busy"}}] = pushes(actions)
+
+    {session, actions} = Session.backup_finished(session, "b1", {:error, "supervisor: full"})
+
+    assert [{"backup_failed", %{"backup_id" => "b1", "reason" => "supervisor: full"}}] =
+             pushes(actions)
+
+    assert session.running_backup == nil
+
+    {_session, actions} = Session.backup_finished(session, "b1", :ok)
+    assert pushes(actions) == []
+  end
 end

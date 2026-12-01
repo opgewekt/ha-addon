@@ -103,6 +103,31 @@ defmodule OpgewektAgent.Platform.LinkTest do
     assert_push("box:box-1", "updates", %{"hash" => "h2"})
   end
 
+  test "makes a backup when asked and reports a failure", c do
+    test_pid = self()
+
+    backup_fun = fn run, opts ->
+      send(test_pid, {:backup, run["backup_id"], opts[:token], opts[:platform_url]})
+      if run["backup_id"] == "b1", do: :ok, else: {:error, "supervisor: no space"}
+    end
+
+    client = c.start_link.(backup_fun: backup_fun)
+    accept_connect(client)
+    assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+    push(client, "box:box-1", "backup_run", %{"backup_id" => "b1", "password" => "P"})
+    assert_push("box:box-1", "backup_started", %{"backup_id" => "b1"})
+    assert_receive {:backup, "b1", "token-" <> _, "https://app.opgewekt.ai"}
+
+    push(client, "box:box-1", "backup_run", %{"backup_id" => "b2", "password" => "P"})
+    assert_push("box:box-1", "backup_started", %{"backup_id" => "b2"})
+
+    assert_push("box:box-1", "backup_failed", %{
+      "backup_id" => "b2",
+      "reason" => "supervisor: no space"
+    })
+  end
+
   test "a released box forgets everything and registers again",
        %{store: store, status: status} = c do
     client = c.start_link.([])

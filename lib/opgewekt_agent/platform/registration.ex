@@ -79,19 +79,5 @@ defmodule OpgewektAgent.Platform.Registration do
 
   defp result(status, _headers, _body), do: {:error, {:unavailable, {:http_status, status}}}
 
-  defp http_options("https://" <> _) do
-    [
-      timeout: 30_000,
-      connect_timeout: 15_000,
-      ssl: [
-        verify: :verify_peer,
-        cacerts: :public_key.cacerts_get(),
-        depth: 4,
-        customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
-      ]
-    ]
-  end
-
-  # Plain http is only allowed for localhost (see OpgewektAgent.Options)
-  defp http_options(_url), do: [timeout: 30_000, connect_timeout: 15_000]
+  defp http_options(url), do: OpgewektAgent.HTTP.options(url)
 end

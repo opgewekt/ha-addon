@@ -13,6 +13,11 @@ supervisor_token = System.get_env("SUPERVISOR_TOKEN")
 ha_url = System.get_env("HA_URL")
 ha_token = System.get_env("HA_TOKEN")
 
+# The Supervisor API, for backups (`hassio_api: true` in addon/config.yaml)
+if supervisor_token do
+  config :opgewekt_agent, :supervisor_api, url: "http://supervisor", token: supervisor_token
+end
+
 cond do
   supervisor_token ->
     config :opgewekt_agent, :home_assistant,

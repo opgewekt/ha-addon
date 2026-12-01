@@ -39,7 +39,8 @@ defmodule OpgewektAgent.Platform.Link do
   `:status`, `:registration` (a module with `register/3`), `:serial_files`,
   `:telemetry` and `:events` (their servers, nil for none), `:reply_timeout_ms`,
   `:state_fun` and `:available_fun` (Home Assistant, for live readings and
-  tests), `:updates_fun` (Home Assistant's update entities), `:activate` (runs a mode script, default `OpgewektAgent.HA.activate/1`),
+  tests), `:updates_fun` (Home Assistant's update entities), `:backup_fun`
+  (makes a backup, default `OpgewektAgent.Backup.run/2`), `:activate` (runs a mode script, default `OpgewektAgent.HA.activate/1`),
   `:task_supervisor`, `:mode_test` (timings for `BatteryModes`),
   `:test_mode` (Slipstream's test mode, see `Slipstream.SocketTest`) and
   `:name`.
@@ -74,6 +75,9 @@ defmodule OpgewektAgent.Platform.Link do
         state_fun: Keyword.get(opts, :state_fun, &OpgewektAgent.HA.state/1),
         available_fun: Keyword.get(opts, :available_fun, &OpgewektAgent.HA.available?/0),
         updates_fun: Keyword.get(opts, :updates_fun, &OpgewektAgent.HA.updates/0),
+        # Makes and uploads a backup (OpgewektAgent.Backup.run/2); {monitor, id} while it runs
+        backup_fun: Keyword.get(opts, :backup_fun, &OpgewektAgent.Backup.run/2),
+        backup_task: nil,
         # Live readings while someone watches: until (monotonic ms), every (ms)
         live_until: nil,
         live_interval: 2_000,
@@ -421,6 +425,33 @@ defmodule OpgewektAgent.Platform.Link do
     end
   end
 
+  # A backup ended
+  def handle_info({:backup_finished, id, result}, socket) do
+    socket =
+      case socket.assigns.backup_task do
+        {ref, ^id} ->
+          Process.demonitor(ref, [:flush])
+          assign(socket, :backup_task, nil)
+
+        _ ->
+          socket
+      end
+
+    {session, actions} = Session.backup_finished(socket.assigns.session, id, result)
+    {:noreply, perform(assign(socket, :session, session), actions)}
+  end
+
+  # The backup task crashed
+  def handle_info(
+        {:DOWN, ref, :process, _pid, reason},
+        %{assigns: %{backup_task: {ref, id}}} = socket
+      ) do
+    Logger.error("Backup crashed: #{inspect(reason)}")
+    socket = assign(socket, :backup_task, nil)
+    {session, actions} = Session.backup_finished(socket.assigns.session, id, {:error, "crashed"})
+    {:noreply, perform(assign(socket, :session, session), actions)}
+  end
+
   # A battery_modes test crashed: give the battery back to the inverter
   def handle_info({:DOWN, ref, :process, _pid, reason}, socket) do
     case find_mode_test(socket, ref) do
@@ -551,6 +582,25 @@ defmodule OpgewektAgent.Platform.Link do
       _ ->
         socket
     end
+  end
+
+  defp perform_one({:run_backup, %{"backup_id" => id} = run}, socket) do
+    link = self()
+    %{backup_fun: backup_fun, store: store, options: options} = socket.assigns
+
+    opts = [
+      platform_url: options.platform_url,
+      token: Store.get(store, :credentials)["token"],
+      data_dir: OpgewektAgent.data_dir(),
+      ha_version: OpgewektAgent.HA.version()
+    ]
+
+    {:ok, pid} =
+      Task.Supervisor.start_child(socket.assigns.task_supervisor, fn ->
+        send(link, {:backup_finished, id, backup_fun.(run, opts)})
+      end)
+
+    assign(socket, :backup_task, {Process.monitor(pid), id})
   end
 
   defp perform_one({:run_reading_test, %{"test_id" => test_id} = run}, socket) do

@@ -8,7 +8,10 @@ platform repository (`~/Projects/opgewekt/app`); the protocol is
 ## Constraints
 
 - Devices are read and controlled only through Home Assistant entities;
-  device credentials stay in Home Assistant.
+  device credentials stay in Home Assistant, except inside the encrypted
+  backups the add-on uploads to the platform (`OpgewektAgent.Backup`).
+- The add-on uses only the Supervisor's backup endpoints
+  (`hassio_role: backup`); the backup password is never logged or stored.
 - Safety limits from the config are enforced locally, whatever the plan says
   and also when the platform is unreachable.
 - The provisioning secret and the box token are never logged.
