@@ -1,0 +1,152 @@
+# Opgewekt control configuration: Solinteg hybrid inverter (MHT series)
+#
+# Lets Opgewekt switch the home battery between its modes (brief section
+# 13.5). It adds one script per mode; Home Assistant's Modbus integration
+# keeps providing the readings and the connection to the inverter.
+#
+# The inverter has two operating modes in register 50000: 257 = general
+# mode (the inverter decides, self-consumption) and 771 = EMS battery
+# control, where register 50207 holds the battery power (W / 10, signed,
+# positive = discharging). Both were used daily on the trial house
+# (Groenling, 2026) by its own Home Assistant automation, which wrote 50207
+# every 20 s and 50000 only when the mode changed; these scripts do the
+# same.
+#
+# A setpoint is a fixed power, so the scripts work it out from the readings
+# each time they run: the add-on repeats the active mode every 30 s, and at
+# once when the grid target moves by 250 W or more.
+#
+# Charging holds a grid import target: the add-on passes it as `grid_w`
+# (what the rest of the quarter hour allows under the maximum grid import),
+# the house and the car go first and the battery takes the rest. Set
+# "Charges to a grid target" in the battery's specs in the Opgewekt portal,
+# so the add-on knows.
+#
+# Before installing:
+#   - A Modbus hub for the inverter in Home Assistant, with sensors for the
+#     battery power, the grid power and the operating mode (register 50000).
+#   - Nothing else controlling the battery (automations, Node-RED, ...).
+#   - Check the hub, unit id (slave), entity ids and powers in
+#     `opgewekt_solinteg_battery` below (set here for the trial house).
+#
+# Install: put this file in /config/packages/ (with
+#   homeassistant:
+#     packages: !include_dir_named packages
+# in configuration.yaml), check the configuration, restart Home Assistant.
+#
+# Then map the battery's roles in the Opgewekt portal:
+#   mode_normal         -> script.opgewekt_battery_normal
+#   mode_hold_discharge -> script.opgewekt_battery_hold_discharge
+#   mode_charge         -> script.opgewekt_battery_charge
+#   mode_discharge      -> script.opgewekt_battery_discharge
+# (no hold-charge mode yet: a one-off setpoint can't stop charging and
+# still follow the house).
+
+script:
+  # Writes the inverter's battery control registers. Used by the mode
+  # scripts below; not a mode itself.
+  opgewekt_solinteg_battery:
+    alias: "Opgewekt: Solinteg battery control"
+    description: "Writes the Solinteg battery control registers (used by the Opgewekt battery modes)."
+    mode: queued
+    fields:
+      battery_mode:
+        description: "normal, hold_discharge, charge or discharge"
+      grid_w:
+        description: "Grid import to hold while charging (W); 2500 when left out"
+    variables:
+      hub: solinteg_omvormer # the Modbus hub of the inverter
+      slave: 255 # the inverter's Modbus unit id
+      battery_power: sensor.omvormer_batterijvermogen # W, positive = discharging
+      grid_power: sensor.omvormer_netvermogen # W, positive = export
+      work_mode: sensor.omvormer_werkmodus_code # register 50000
+      max_power_w: 10000 # maximum charge and discharge power (W)
+      export_limit_w: 20000 # maximum grid export (W)
+      # What the house takes from the grid with the battery idle (W,
+      # negative = solar surplus)
+      house_w: "{{ states(battery_power) | float(0) - states(grid_power) | float(0) }}"
+      setpoint_w: >-
+        {% if battery_mode == 'charge' %}
+          {{ 0 - ([[(grid_w | default(2500) | float(2500)) - house_w, 0] | max, max_power_w] | min) }}
+        {% elif battery_mode == 'discharge' %}
+          {{ [[max_power_w, export_limit_w + house_w] | min, 0] | max }}
+        {% elif battery_mode == 'hold_discharge' %}
+          {{ [house_w + 100, 0] | min if house_w < 0 else 0 }}
+        {% else %}
+          0
+        {% endif %}
+      # W / 10, signed 16 bit (two's complement), at most 30 kW
+      register: >-
+        {% set r = [[((setpoint_w | float(0)) / 10) | round | int, -3000] | max, 3000] | min %}
+        {{ r if r >= 0 else 65536 + r }}
+      ems: "{{ battery_mode in ['hold_discharge', 'charge', 'discharge'] }}"
+    sequence:
+      - action: modbus.write_register
+        data:
+          hub: "{{ hub }}"
+          slave: "{{ slave }}"
+          address: 50207 # battery power setpoint
+          value: "{{ register | int }}"
+      # The operating mode only when it changes
+      - if:
+          - condition: template
+            value_template: "{{ states(work_mode) | int(0) != (771 if ems else 257) }}"
+        then:
+          - action: modbus.write_register
+            data:
+              hub: "{{ hub }}"
+              slave: "{{ slave }}"
+              address: 50000 # operating mode: 257 = general, 771 = EMS battery control
+              value: "{{ 771 if ems else 257 }}"
+          - delay:
+              seconds: 1
+          - action: homeassistant.update_entity
+            target:
+              entity_id: "{{ work_mode }}"
+
+  # The inverter decides (self-consumption)
+  opgewekt_battery_normal:
+    alias: "Opgewekt: battery normal"
+    description: "Gives the battery back to the inverter's own control."
+    mode: queued
+    sequence:
+      - action: script.opgewekt_solinteg_battery
+        data:
+          battery_mode: normal
+
+  # No discharging; a solar surplus still charges the battery
+  opgewekt_battery_hold_discharge:
+    alias: "Opgewekt: battery hold discharge"
+    description: "Stops discharging; charging from solar stays allowed."
+    mode: queued
+    sequence:
+      - action: script.opgewekt_solinteg_battery
+        data:
+          battery_mode: hold_discharge
+
+  # Charges from the grid up to a grid import target: the house and the car
+  # go first, the battery takes the rest
+  opgewekt_battery_charge:
+    alias: "Opgewekt: battery charge from the grid"
+    description: "Charges the battery from the grid, holding the grid import at a target."
+    mode: queued
+    fields:
+      grid_w:
+        description: "Grid import to hold (W); set by the add-on"
+        example: 3840
+    sequence:
+      - action: script.opgewekt_solinteg_battery
+        data:
+          battery_mode: charge
+          # Without a target (a commissioning test): 2500 W from the grid
+          grid_w: "{{ grid_w | default(2500) }}"
+
+  # Discharges at the maximum power, within the export limit
+  opgewekt_battery_discharge:
+    alias: "Opgewekt: battery discharge to the grid"
+    description: "Discharges the battery to the grid at the maximum power, within the export limit."
+    mode: queued
+    sequence:
+      - action: script.opgewekt_solinteg_battery
+        data:
+          battery_mode: discharge

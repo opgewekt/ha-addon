@@ -5,7 +5,7 @@
 # Container Registry (published by .forgejo/workflows/release.yml), so the
 # Pi never builds anything.
 name: Opgewekt
-version: "0.12.1"
+version: "0.12.2"
 slug: opgewekt
 description: Connects this home's energy devices to Opgewekt.
 url: https://opgewekt.ai
