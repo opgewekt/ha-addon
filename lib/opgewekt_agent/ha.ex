@@ -20,7 +20,12 @@ defmodule OpgewektAgent.HA do
   `:updates_settle_ms` (15 s): while Home Assistant starts, entities appear
   one by one, and a report made halfway would look like removed add-ons.
   The entity registry is read again (debounced) when it changes, so a new
-  add-on gets its integration.
+  add-on gets its integration. The inventory is rebuilt (debounced) when an
+  entity appears or disappears, also without access to the registries.
+
+  Home Assistant rejects a command whose id isn't higher than every id
+  before it on the connection: the fixed ids below go out in increasing
+  order right after authenticating, later commands take `next_id`.
   """
   use GenServer
 
@@ -34,13 +39,14 @@ defmodule OpgewektAgent.HA do
   @ping_ms 30_000
   @updates_settle_ms 15_000
   @registry_refresh_ms 5_000
+  @inventory_refresh_ms 2_000
 
-  # Command ids for the replies we wait for
+  # Command ids for the replies we wait for, sent in this order
   @get_states 1
   @subscribe 2
-  @entity_registry 3
-  @device_registry 4
-  @subscribe_registry 5
+  @subscribe_registry 3
+  @entity_registry 4
+  @device_registry 5
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -160,6 +166,9 @@ defmodule OpgewektAgent.HA do
       ref: nil,
       status: nil,
       resp_headers: [],
+      # Frames that came with the upgrade response, before the websocket was
+      # set up
+      early_data: "",
       next_id: 10,
       attempt: 0,
       synced?: false,
@@ -173,6 +182,9 @@ defmodule OpgewektAgent.HA do
       updates_timer: nil,
       updates_settle_ms: Keyword.get(opts, :updates_settle_ms, @updates_settle_ms),
       registry_timer: nil,
+      # The id of the last entity registry refresh
+      registry_request: nil,
+      inventory_timer: nil,
       # Service calls waiting for their result: id => {from, timer}
       calls: %{}
     }
@@ -256,12 +268,12 @@ defmodule OpgewektAgent.HA do
   end
 
   def handle_info(:refresh_registry, state) do
-    {:noreply,
-     send_command(%{state | registry_timer: nil}, %{
-       "id" => @entity_registry,
-       "type" => "config/entity_registry/list"
-     })}
+    state = %{state | registry_timer: nil, registry_request: state.next_id}
+    {:noreply, send_command(state, %{"type" => "config/entity_registry/list"})}
   end
+
+  def handle_info(:refresh_inventory, state),
+    do: {:noreply, refresh_inventory(%{state | inventory_timer: nil})}
 
   def handle_info(:ping, %{websocket: nil} = state), do: {:noreply, state}
 
@@ -294,7 +306,16 @@ defmodule OpgewektAgent.HA do
 
     with {:ok, conn} <- Mint.HTTP.connect(http_scheme, uri.host, uri.port, protocols: [:http1]),
          {:ok, conn, ref} <- Mint.WebSocket.upgrade(ws_scheme, conn, uri.path || "/", []) do
-      {:ok, %{state | conn: conn, ref: ref, websocket: nil, status: nil, resp_headers: []}}
+      {:ok,
+       %{
+         state
+         | conn: conn,
+           ref: ref,
+           websocket: nil,
+           status: nil,
+           resp_headers: [],
+           early_data: ""
+       }}
     else
       {:error, reason} -> {:error, reason}
       {:error, _conn, reason} -> {:error, reason}
@@ -325,7 +346,12 @@ defmodule OpgewektAgent.HA do
   defp handle_response({:done, ref}, %{ref: ref, websocket: nil} = state) do
     case Mint.WebSocket.new(state.conn, ref, state.status, state.resp_headers) do
       {:ok, conn, websocket} ->
-        %{state | conn: conn, websocket: websocket}
+        early_data = state.early_data
+        state = %{state | conn: conn, websocket: websocket, early_data: ""}
+
+        if early_data == "",
+          do: state,
+          else: handle_response({:data, ref, early_data}, state)
 
       {:error, conn, reason} ->
         Logger.warning("Home Assistant refused the websocket: #{inspect(reason)}")
@@ -344,6 +370,11 @@ defmodule OpgewektAgent.HA do
         %{state | websocket: websocket}
     end
   end
+
+  # Home Assistant's first frame (`auth_required`) can arrive in the same
+  # packet as the upgrade response; Mint then returns it before `:done`
+  defp handle_response({:data, ref, data}, %{ref: ref, websocket: nil} = state),
+    do: %{state | early_data: state.early_data <> data}
 
   defp handle_response(_response, state), do: state
 
@@ -377,20 +408,7 @@ defmodule OpgewektAgent.HA do
     Status.update(%{home_assistant: :connected, ha_version: state.version})
     Process.send_after(self(), :ping, @ping_ms)
 
-    %{state | attempt: 0}
-    |> send_command(%{"id" => @get_states, "type" => "get_states"})
-    |> send_command(%{
-      "id" => @subscribe,
-      "type" => "subscribe_events",
-      "event_type" => "state_changed"
-    })
-    |> send_command(%{
-      "id" => @subscribe_registry,
-      "type" => "subscribe_events",
-      "event_type" => "entity_registry_updated"
-    })
-    |> send_command(%{"id" => @entity_registry, "type" => "config/entity_registry/list"})
-    |> send_command(%{"id" => @device_registry, "type" => "config/device_registry/list"})
+    Enum.reduce(connect_commands(), %{state | attempt: 0}, &send_command(&2, &1))
   end
 
   defp handle_message(%{"type" => "auth_invalid", "message" => message}, state) do
@@ -410,7 +428,8 @@ defmodule OpgewektAgent.HA do
     state
   end
 
-  defp handle_message(%{"id" => @entity_registry, "success" => true, "result" => entries}, state) do
+  defp handle_message(%{"id" => id, "success" => true, "result" => entries}, state)
+       when id == @entity_registry or id == state.registry_request do
     registry = Map.new(entries, &{&1["entity_id"], Map.take(&1, ["platform", "device_id"])})
     %{state | entity_registry: registry} |> refresh_inventory() |> refresh_updates()
   end
@@ -423,7 +442,7 @@ defmodule OpgewektAgent.HA do
   # Registries need an admin token; without them the inventory has no
   # integration and uses friendly names
   defp handle_message(%{"id" => id, "success" => false, "error" => error}, state)
-       when id in [@entity_registry, @device_registry] do
+       when id in [@entity_registry, @device_registry] or id == state.registry_request do
     Logger.info("Home Assistant registry not available: #{error["message"]}")
     state
   end
@@ -460,11 +479,13 @@ defmodule OpgewektAgent.HA do
     case data do
       %{"entity_id" => entity_id, "new_state" => nil} ->
         :ets.delete(@table, entity_id)
-        maybe_refresh_updates(state, entity_id)
+        state |> maybe_refresh_updates(entity_id) |> schedule_inventory()
 
       %{"entity_id" => entity_id, "new_state" => new_state} ->
+        new? = not :ets.member(@table, entity_id)
         :ets.insert(@table, {entity_id, compact(new_state)})
-        maybe_refresh_updates(state, entity_id)
+        state = maybe_refresh_updates(state, entity_id)
+        if new?, do: schedule_inventory(state), else: state
 
       _ ->
         state
@@ -474,6 +495,32 @@ defmodule OpgewektAgent.HA do
   defp handle_message(_message, state), do: state
 
   defp compact(state), do: Map.take(state, ["entity_id", "state", "attributes", "last_changed"])
+
+  @doc false
+  # The commands sent right after authenticating, ids increasing
+  def connect_commands do
+    [
+      %{"id" => @get_states, "type" => "get_states"},
+      %{"id" => @subscribe, "type" => "subscribe_events", "event_type" => "state_changed"},
+      %{
+        "id" => @subscribe_registry,
+        "type" => "subscribe_events",
+        "event_type" => "entity_registry_updated"
+      },
+      %{"id" => @entity_registry, "type" => "config/entity_registry/list"},
+      %{"id" => @device_registry, "type" => "config/device_registry/list"}
+    ]
+  end
+
+  # An entity appeared or disappeared: rebuild the inventory once things
+  # are quiet (a new integration adds its entities one by one)
+  defp schedule_inventory(%{inventory_timer: nil} = state),
+    do: %{
+      state
+      | inventory_timer: Process.send_after(self(), :refresh_inventory, @inventory_refresh_ms)
+    }
+
+  defp schedule_inventory(state), do: state
 
   defp refresh_inventory(%{synced?: false} = state), do: state
 
