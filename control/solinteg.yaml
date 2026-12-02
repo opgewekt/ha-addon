@@ -20,7 +20,9 @@
 # (what the rest of the quarter hour allows under the maximum grid import),
 # the house and the car go first and the battery takes the rest. Set
 # "Charges to a grid target" in the battery's specs in the Opgewekt portal,
-# so the add-on knows.
+# so the add-on knows. Without a target (the `battery_modes` commissioning
+# test) the battery charges at a fixed 1000 W: a target would leave it
+# idle whenever the house alone takes more than that target.
 #
 # Before installing:
 #   - A Modbus hub for the inverter in Home Assistant, with sensors for the
@@ -53,7 +55,7 @@ script:
       battery_mode:
         description: "normal, hold_discharge, charge or discharge"
       grid_w:
-        description: "Grid import to hold while charging (W); 2500 when left out"
+        description: "Grid import to hold while charging (W); without it the battery charges at test_charge_w"
     variables:
       hub: solinteg_omvormer # the Modbus hub of the inverter
       slave: 255 # the inverter's Modbus unit id
@@ -62,12 +64,15 @@ script:
       work_mode: sensor.omvormer_werkmodus_code # register 50000
       max_power_w: 10000 # maximum charge and discharge power (W)
       export_limit_w: 20000 # maximum grid export (W)
+      test_charge_w: 1000 # charge power without a grid target (W)
       # What the house takes from the grid with the battery idle (W,
       # negative = solar surplus)
       house_w: "{{ states(battery_power) | float(0) - states(grid_power) | float(0) }}"
       setpoint_w: >-
-        {% if battery_mode == 'charge' %}
-          {{ 0 - ([[(grid_w | default(2500) | float(2500)) - house_w, 0] | max, max_power_w] | min) }}
+        {% if battery_mode == 'charge' and grid_w is defined %}
+          {{ 0 - ([[(grid_w | float(0)) - house_w, 0] | max, max_power_w] | min) }}
+        {% elif battery_mode == 'charge' %}
+          {{ 0 - test_charge_w }}
         {% elif battery_mode == 'discharge' %}
           {{ [[max_power_w, export_limit_w + house_w] | min, 0] | max }}
         {% elif battery_mode == 'hold_discharge' %}
@@ -135,11 +140,19 @@ script:
         description: "Grid import to hold (W); set by the add-on"
         example: 3840
     sequence:
-      - action: script.opgewekt_solinteg_battery
-        data:
-          battery_mode: charge
-          # Without a target (a commissioning test): 2500 W from the grid
-          grid_w: "{{ grid_w | default(2500) }}"
+      - if:
+          - condition: template
+            value_template: "{{ grid_w is defined }}"
+        then:
+          - action: script.opgewekt_solinteg_battery
+            data:
+              battery_mode: charge
+              grid_w: "{{ grid_w }}"
+        # Without a target (the commissioning test): a fixed charge power
+        else:
+          - action: script.opgewekt_solinteg_battery
+            data:
+              battery_mode: charge
 
   # Discharges at the maximum power, within the export limit
   opgewekt_battery_discharge:
