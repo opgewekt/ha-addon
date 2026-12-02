@@ -300,6 +300,7 @@ defmodule OpgewektAgent.Control do
         input = %{
           now: now,
           status: entity_state(state, entities["status"]),
+          connected: connected(state, entities["connected"]),
           setpoint_a: entity_number(state, entities["current_limit"]),
           actual_a: entity_number(state, entities["current"]),
           car_w: config |> Sources.from_config() |> value({:id, charger["id"]}, "power", state),
@@ -348,6 +349,22 @@ defmodule OpgewektAgent.Control do
       %{follow: follow, windows: windows}
     else
       _ -> nil
+    end
+  end
+
+  # Whether a car is plugged into this charger, from the `connected` role (a
+  # plug binary sensor, or a charger status sensor); nil when it isn't
+  # mapped. A mapped entity that is unavailable counts as not connected: the
+  # box leaves a car alone it can't place
+  @not_connected ~w(off false disconnected not_connected unplugged unavailable unknown)
+
+  @doc false
+  def connected(_state, nil), do: nil
+
+  def connected(state, %{} = mapping) do
+    case entity_state(state, mapping) do
+      value when is_binary(value) -> String.downcase(value) not in @not_connected
+      _ -> false
     end
   end
 
@@ -432,9 +449,13 @@ defmodule OpgewektAgent.Control do
             "#{format_kwh(delivered_wh)}/#{format_kwh(energy_wh)} kWh"
       end
 
+    car_status =
+      if input.connected == false,
+        do: "not at this charger",
+        else: input.status || "unknown"
+
     status(state, %{
-      ev:
-        "#{input.status || "unknown"} · #{session} · limit #{format_a(input.setpoint_a)} · #{schedule}"
+      ev: "#{car_status} · #{session} · limit #{format_a(input.setpoint_a)} · #{schedule}"
     })
 
     state

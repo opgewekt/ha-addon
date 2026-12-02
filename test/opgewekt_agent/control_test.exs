@@ -302,12 +302,13 @@ defmodule OpgewektAgent.ControlTest do
       }
     end
 
-    defp start_car(c, car_status) do
+    defp start_car(c, car_status, connected \\ "on") do
       test_pid = self()
 
       car_state = fn
         "sensor.p1" -> %{"state" => "1200"}
         "sensor.car_status" -> %{"state" => car_status}
+        "binary_sensor.wc_connected" -> %{"state" => connected}
         "number.car_limit" -> %{"state" => "16"}
         "sensor.car_current" -> %{"state" => "0"}
         _ -> nil
@@ -352,6 +353,41 @@ defmodule OpgewektAgent.ControlTest do
 
       Control.tick(control)
       assert_received {:switch, "switch.car_charge", false}
+    end
+
+    test "leaves a car alone that charges at another charger", c do
+      connected = %{"entity_id" => "binary_sensor.wc_connected", "direction" => "read"}
+
+      config =
+        update_in(ev_config(), ["payload", "assets"], fn [grid, ev] ->
+          [grid, put_in(ev, ["entities", "connected"], connected)]
+        end)
+
+      :ok = Store.put(c.store, :config, config)
+      :ok = Store.put(c.store, :plan, ev_plan([{"2026-11-28T22:35:00Z", "2026-11-28T22:45:00Z"}]))
+      control = start_car(c, "charging", "off")
+
+      Control.tick(control)
+      refute_received {:switch, _, _}
+      refute_received {:set_number, _, _}
+    end
+
+    test "whether a car is plugged into this charger" do
+      state = fn value ->
+        %{state_fun: fn "binary_sensor.wc" -> value && %{"state" => value} end}
+      end
+
+      mapping = %{"entity_id" => "binary_sensor.wc"}
+
+      assert Control.connected(state.("on"), nil) == nil
+      assert Control.connected(state.("on"), mapping)
+      refute Control.connected(state.("off"), mapping)
+      refute Control.connected(state.("unavailable"), mapping)
+      refute Control.connected(state.(nil), mapping)
+
+      # A charger's status sensor works too
+      assert Control.connected(state.("charging"), mapping)
+      refute Control.connected(state.("not_connected"), mapping)
     end
 
     test "reads the schedule from a running plan only" do
