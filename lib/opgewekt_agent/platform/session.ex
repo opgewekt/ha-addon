@@ -22,6 +22,7 @@ defmodule OpgewektAgent.Platform.Session do
     * `{:run_mode_test, run}` - run `battery_modes`
       (`OpgewektAgent.Commissioning.BatteryModes`), only with `control` on
     * `{:cancel_test, test_id}` - stop a running test
+    * `{:run_backup, run}` - make and upload a backup (`OpgewektAgent.Backup`)
     * `:reregister` - the box was released: forget the token, register again
 
   Until the control loop exists (M19) the box doesn't steer anything: it
@@ -43,6 +44,7 @@ defmodule OpgewektAgent.Platform.Session do
     control: "off",
     edge_mode: "unknown",
     running_tests: MapSet.new(),
+    running_backup: nil,
     finished_tests: %{}
   ]
 
@@ -59,6 +61,7 @@ defmodule OpgewektAgent.Platform.Session do
           | {:run_reading_test, map()}
           | {:run_mode_test, map()}
           | {:cancel_test, String.t()}
+          | {:run_backup, map()}
           | :reregister
 
   @protocol 1
@@ -252,6 +255,27 @@ defmodule OpgewektAgent.Platform.Session do
     {session, [{:live, interval_s * 1_000, seconds * 1_000}]}
   end
 
+  # Sent again after every join while the platform waits for it: a backup
+  # that is being made carries on. One at a time.
+  def handle(session, "backup_run", %{"backup_id" => id, "password" => password} = run)
+      when is_binary(id) and is_binary(password) do
+    cond do
+      session.running_backup == id ->
+        {session, []}
+
+      session.running_backup != nil ->
+        {session, [{:push, "backup_failed", %{"backup_id" => id, "reason" => "busy"}}]}
+
+      true ->
+        {%{session | running_backup: id},
+         [
+           {:log, :info, "Making a backup for the platform"},
+           {:push, "backup_started", %{"backup_id" => id}},
+           {:run_backup, run}
+         ]}
+    end
+  end
+
   def handle(session, "inventory_request", _payload),
     do: {session, [{:log, :info, "Inventory requested"}, :send_inventory, :send_updates]}
 
@@ -260,6 +284,25 @@ defmodule OpgewektAgent.Platform.Session do
 
   def handle(session, event, _payload),
     do: {session, [{:log, :warning, "Ignoring unknown message #{event}"}]}
+
+  @doc "A backup ended: reports a failure to the platform."
+  @spec backup_finished(t(), String.t(), :ok | {:error, String.t()}) :: {t(), [action()]}
+  def backup_finished(session, id, result) do
+    session = if session.running_backup == id, do: %{session | running_backup: nil}, else: session
+
+    case result do
+      :ok ->
+        {session, [{:log, :info, "Backup uploaded"}]}
+
+      {:error, reason} ->
+        {session,
+         [
+           {:log, :warning, "Backup failed: #{reason}"},
+           {:push, "backup_failed",
+            %{"backup_id" => id, "reason" => String.slice(reason, 0, 200)}}
+         ]}
+    end
+  end
 
   defp refuse(session, %{"test_id" => test_id} = run, result) do
     {session,

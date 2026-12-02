@@ -39,7 +39,14 @@ a wrong secret).
 - Events for the installation's activity log: the add-on starting, Home
   Assistant being unreachable for over a minute, and a mapped entity
   without a value for over a minute (and when each is back).
-
+- Every night, a backup of Home Assistant (configuration and add-ons,
+  without the history database), so Opgewekt can restore the installation
+  on a new box. It is encrypted with a password per installation that
+  only Opgewekt's administrators can see, and it contains the logins of
+  your devices. For this the add-on may use Home Assistant's backup
+  functions (and nothing else of the Supervisor). The add-on removes its
+  own copy on this box after the upload; Home Assistant's own backups stay
+  as they are.
 
 ## Control
 
