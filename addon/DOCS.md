@@ -79,6 +79,11 @@ schedule" on in the portal, the add-on never stops the car: it charges
 whenever it is plugged in, until it is full, kept under the maximum.
 Without a plan from Opgewekt the add-on doesn't start or stop the car.
 
+When the car's status comes from the car itself (its own integration), it
+also says "charging" at work or at a public charger. Link the charger's
+"vehicle connected" sensor (role `connected`) in the portal: the add-on
+then leaves a car that isn't plugged into your charger alone.
+
 A battery is controlled through a few Home Assistant scripts
 (`script.opgewekt_battery_*`) that Opgewekt provides for your inverter.
 After a test, a cancelled test or a restart, the add-on always puts the

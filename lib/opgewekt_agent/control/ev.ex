@@ -21,6 +21,12 @@ defmodule OpgewektAgent.Control.Ev do
     * **No schedule** (no plan, or a plan without one): the box doesn't
       start or stop the car.
 
+  **Another charger**: the car's status and switch often come from the
+  car itself (its cloud integration), so they report charging wherever it
+  is plugged in. With `connected` (whether a car is plugged into this
+  charger) mapped, a car that isn't connected here is left alone: no
+  start, no stop, no current. Without it the status decides.
+
   No stop-and-go: sessions start and stop only at those moments, and never
   a new command within a minute of the last one (the charger's state takes
   a while to follow). A car that still reports charging after a stop gets
@@ -62,6 +68,8 @@ defmodule OpgewektAgent.Control.Ev do
     * `:now`
     * `:status` - the charger's status (`charging`, `stopped`, `complete`,
       `disconnected`, ...)
+    * `:connected` - whether a car is plugged into this charger: `true`,
+      `false`, or nil when that isn't mapped (optional)
     * `:setpoint_a` - the current limit now set; `:actual_a` - the current
       the car draws per phase (nil if unknown); `:car_w` - the charger's
       power (nil if unknown)
@@ -76,8 +84,10 @@ defmodule OpgewektAgent.Control.Ev do
   """
   @spec decide(t(), map()) :: {t(), [term()]}
   def decide(%__MODULE__{} = state, input) do
-    charging? = input.status in @charging
-    plugged? = input.status not in @unplugged
+    # A car plugged in elsewhere is neither charging nor plugged in here
+    here? = Map.get(input, :connected) != false
+    charging? = here? and input.status in @charging
+    plugged? = here? and input.status not in @unplugged
     window = active_window(input)
 
     state =

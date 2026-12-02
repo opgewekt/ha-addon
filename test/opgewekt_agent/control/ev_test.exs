@@ -69,6 +69,40 @@ defmodule OpgewektAgent.Control.EvTest do
     assert {_ev, [{:set_current, 5}, :start]} = Ev.decide(ev, input([]))
   end
 
+  test "a car charging at another charger is left alone, outside and in a window" do
+    # Charging at the office: the car's status says charging, the wall
+    # connector at home says no car
+    away = [connected: false, grid_w: 20_000] ++ charging(10.0)
+
+    assert {ev, []} = Ev.decide(%Ev{}, input([now: ~U[2026-11-28 15:00:00Z]] ++ away))
+    assert ev.session == nil
+
+    # In a window: no start, no current, no energy counted
+    assert {ev, []} = Ev.decide(ev, input(away))
+    assert {ev, []} = Ev.decide(ev, input([now: at(30)] ++ away))
+
+    assert Ev.schedule_state(ev, input([now: at(30)] ++ away)) ==
+             {:in_window, @window.until, 0.0, 5_000}
+
+    # Home and plugged into the wall connector: the schedule applies again
+    assert {_ev, [{:stop, "outside_schedule"}]} =
+             Ev.decide(
+               %Ev{},
+               input([now: ~U[2026-11-28 15:00:00Z], connected: true] ++ charging())
+             )
+
+    assert {_ev, [{:set_current, 5}, :start]} = Ev.decide(ev, input(now: at(90), connected: true))
+  end
+
+  test "a car the box stopped and that leaves for another charger is forgotten" do
+    outside = [now: ~U[2026-11-28 21:00:00Z], connected: true] ++ charging()
+    {ev, [{:stop, "outside_schedule"}]} = Ev.decide(%Ev{}, input(outside))
+    assert ev.stopped_by_box
+
+    {ev, []} = Ev.decide(ev, input(now: ~U[2026-11-28 21:10:00Z], connected: false))
+    refute ev.stopped_by_box
+  end
+
   test "a car that keeps charging after a stop gets the next stop only after 5 minutes" do
     outside = [now: ~U[2026-11-29 07:17:00Z]] ++ charging()
     {ev, [{:stop, "outside_schedule"}]} = Ev.decide(%Ev{}, input(outside))
