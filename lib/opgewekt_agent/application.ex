@@ -18,6 +18,7 @@ defmodule OpgewektAgent.Application do
         OpgewektAgent.Events,
         OpgewektAgent.HA
       ] ++
+        solar_forecast() ++
         telemetry() ++
         control() ++
         status_page() ++
@@ -38,6 +39,12 @@ defmodule OpgewektAgent.Application do
     else
       []
     end
+  end
+
+  defp solar_forecast do
+    if Application.get_env(:opgewekt_agent, :solar_forecast, true),
+      do: [OpgewektAgent.SolarForecast],
+      else: []
   end
 
   defp telemetry do

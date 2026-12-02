@@ -141,6 +141,18 @@ defmodule OpgewektAgent.HA do
     call_service(domain, if(on?, do: "turn_on", else: "turn_off"), %{"entity_id" => entity_id})
   end
 
+  @doc """
+  Sends a websocket command (`%{"type" => ...}` and its fields) and waits
+  for its result (at most 30 s): `{:ok, result}`, or `{:error, reason}`
+  like `call_service/4`.
+  """
+  @spec command(map()) :: {:ok, term()} | {:error, term()}
+  def command(%{"type" => _} = command) do
+    GenServer.call(__MODULE__, {:command, command}, 35_000)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
   @doc "The Home Assistant version, or nil."
   def version do
     GenServer.call(__MODULE__, :version)
@@ -185,7 +197,7 @@ defmodule OpgewektAgent.HA do
       # The id of the last entity registry refresh
       registry_request: nil,
       inventory_timer: nil,
-      # Service calls waiting for their result: id => {from, timer}
+      # Service calls and commands waiting for their result: id => {from, timer, kind}
       calls: %{}
     }
 
@@ -219,17 +231,22 @@ defmodule OpgewektAgent.HA do
       do: {:reply, {:error, :unavailable}, state}
 
   def handle_call({:call_service, domain, service, target, data}, from, state) do
-    id = state.next_id
-    timer = Process.send_after(self(), {:call_timeout, id}, 30_000)
-
     command =
       %{"type" => "call_service", "domain" => domain, "service" => service}
       |> then(&if(target == %{}, do: &1, else: Map.put(&1, "target", target)))
       |> then(&if(data == %{}, do: &1, else: Map.put(&1, "service_data", data)))
 
-    state = send_command(%{state | calls: Map.put(state.calls, id, {from, timer})}, command)
-    {:noreply, state}
+    {:noreply, start_call(state, from, :service, command)}
   end
+
+  def handle_call({:command, _command}, _from, %{synced?: false} = state),
+    do: {:reply, {:error, :unavailable}, state}
+
+  def handle_call({:command, _command}, _from, %{websocket: nil} = state),
+    do: {:reply, {:error, :unavailable}, state}
+
+  def handle_call({:command, command}, from, state),
+    do: {:noreply, start_call(state, from, :command, Map.delete(command, "id"))}
 
   @impl true
   def handle_info(:connect, state) do
@@ -245,7 +262,7 @@ defmodule OpgewektAgent.HA do
 
   def handle_info({:call_timeout, id}, state) do
     case Map.pop(state.calls, id) do
-      {{from, _timer}, calls} ->
+      {{from, _timer, _kind}, calls} ->
         GenServer.reply(from, {:error, :timeout})
         {:noreply, %{state | calls: calls}}
 
@@ -329,7 +346,7 @@ defmodule OpgewektAgent.HA do
     set_available(false)
 
     # Calls in flight get no answer on a new connection
-    for {_id, {from, timer}} <- state.calls do
+    for {_id, {from, timer, _kind}} <- state.calls do
       Process.cancel_timer(timer)
       GenServer.reply(from, {:error, :disconnected})
     end
@@ -447,16 +464,17 @@ defmodule OpgewektAgent.HA do
     state
   end
 
-  # The result of a service call
+  # The result of a service call or command
   defp handle_message(%{"id" => id, "type" => "result"} = message, state)
        when is_map_key(state.calls, id) do
-    {{from, timer}, calls} = Map.pop(state.calls, id)
+    {{from, timer, kind}, calls} = Map.pop(state.calls, id)
     Process.cancel_timer(timer)
 
     reply =
-      case message do
-        %{"success" => true} -> :ok
-        %{"error" => %{"code" => code, "message" => text}} -> {:error, {:service, code, text}}
+      case {kind, message} do
+        {:service, %{"success" => true}} -> :ok
+        {:command, %{"success" => true} = result} -> {:ok, result["result"]}
+        {_, %{"error" => %{"code" => code, "message" => text}}} -> {:error, {kind, code, text}}
         _ -> {:error, :failed}
       end
 
@@ -559,6 +577,13 @@ defmodule OpgewektAgent.HA do
       nil -> :ok
       pid -> send(pid, {:home_assistant, event})
     end
+  end
+
+  # Sends a command whose result a caller waits for
+  defp start_call(state, from, kind, command) do
+    id = state.next_id
+    timer = Process.send_after(self(), {:call_timeout, id}, 30_000)
+    send_command(%{state | calls: Map.put(state.calls, id, {from, timer, kind})}, command)
   end
 
   defp send_command(state, command) do
