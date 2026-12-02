@@ -29,7 +29,9 @@ defmodule OpgewektAgent.Backup.SupervisorAPI do
              :post,
              config[:url] <> "/backups/new/full",
              auth(config),
-             {"application/json", body}, timeout: @create_timeout_ms),
+             {"application/json", body},
+             timeout: @create_timeout_ms
+           ),
          {:ok, %{"result" => "ok", "data" => %{"slug" => slug}}} <- JSON.decode(response) do
       {:ok, slug}
     else
