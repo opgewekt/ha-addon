@@ -71,6 +71,35 @@ defmodule OpgewektAgent.Control.DecisionTest do
              )
   end
 
+  test "sells at the planned power, down to the slot's target charge" do
+    sell =
+      slot(%{
+        "soc_target_pct" => 40.0,
+        "max_discharge_w" => 5_000.0,
+        "discharge_w" => 5_000.0
+      })
+
+    modes = ["discharge" | @modes]
+
+    assert %{mode: "discharge", reason: "plan"} =
+             decision = Decision.decide(input(slot: sell, soc: 60.0, modes: modes))
+
+    assert Decision.discharge_power_w(decision, input(slot: sell)) == 5_000
+
+    # At the target: the battery covers the house only
+    assert %{mode: "normal"} = Decision.decide(input(slot: sell, soc: 40.0, modes: modes))
+
+    # The minimum charge stops selling
+    assert %{mode: "hold_discharge", reason: "min_soc"} =
+             Decision.decide(
+               input(
+                 slot: put_in(sell, ["battery", "soc_target_pct"], 5.0),
+                 soc: 10.0,
+                 modes: modes
+               )
+             )
+  end
+
   test "no plan or missing readings: normal" do
     assert %{mode: "normal", edge_mode: :fallback, reason: "no_plan"} =
              Decision.decide(input(slot: nil))

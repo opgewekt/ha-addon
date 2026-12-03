@@ -29,8 +29,8 @@ ready-made configuration per inverter family, to put in Home Assistant's
 
 | File | Inverter | Modes |
 |------|----------|-------|
-| `control/sma-smart-energy.yaml` | SMA Sunny Tripower Smart Energy (hybrid), Modbus TCP | normal, hold_discharge, charge (to a grid target), hold_charge |
-| `control/solinteg.yaml` | Solinteg hybrid (MHT series), through an existing Modbus hub | normal, hold_discharge, charge (to a grid target), discharge |
+| `control/sma-smart-energy.yaml` | SMA Sunny Tripower Smart Energy (hybrid), Modbus TCP | normal, hold_discharge, charge (to a grid target), hold_charge, discharge (to an export target) |
+| `control/solinteg.yaml` | Solinteg hybrid (MHT series), through an existing Modbus hub | normal, hold_discharge, charge (to a grid target), discharge (at a set power) |
 
 A `charge` script that holds a grid import target takes it as the field
 `grid_w` (W); the add-on passes it when the battery's specs have

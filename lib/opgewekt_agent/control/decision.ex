@@ -10,6 +10,8 @@ defmodule OpgewektAgent.Control.Decision do
   2. **fallback**: no plan slot for now (no plan, expired): `normal`.
   3. **following_plan**: the slot's battery targets give the wanted mode:
      grid charging allowed and under the slot's target charge: `charge`;
+     selling (`discharge_w`) and above the slot's target charge:
+     `discharge`, at that power (`power_w` for the script);
      no discharging planned (`max_discharge_w` 0): `hold_discharge`;
      less discharging planned than the house would take in `normal`
      (where the inverter covers everything): `hold_discharge`, and the
@@ -87,6 +89,10 @@ defmodule OpgewektAgent.Control.Decision do
       battery["allow_grid_charge"] == true and (not is_number(target) or soc < target) ->
         {"charge", "plan"}
 
+      # Selling: down to the slot's target charge, then the house only
+      selling?(battery) and (not is_number(target) or soc > target) ->
+        {"discharge", "plan"}
+
       battery["max_discharge_w"] == 0 or battery["max_discharge_w"] == 0.0 ->
         {"hold_discharge", "plan"}
 
@@ -100,6 +106,20 @@ defmodule OpgewektAgent.Control.Decision do
         {"normal", "plan"}
     end
   end
+
+  defp selling?(battery), do: is_number(battery["discharge_w"]) and battery["discharge_w"] > 0
+
+  @doc """
+  The power to discharge at when selling (the slot's `discharge_w`, W), for
+  the `discharge` mode's script; nil for other modes.
+  """
+  @spec discharge_power_w(map(), map()) :: integer() | nil
+  def discharge_power_w(%{mode: "discharge"}, %{slot: %{"battery" => battery}})
+      when is_map(battery) do
+    if selling?(battery), do: round(battery["discharge_w"])
+  end
+
+  def discharge_power_w(_decision, _input), do: nil
 
   # At the minimum charge the battery may not discharge further
   defp min_soc(mode, reason, %{soc: soc, min_soc: min}) when mode in ["normal", "discharge"] do

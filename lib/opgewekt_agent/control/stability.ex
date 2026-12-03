@@ -15,6 +15,8 @@ defmodule OpgewektAgent.Control.Stability do
     stepped down in a quarter hour, the battery doesn't go back to charging
     from the grid in it.
   * Fallback and safe_stop always go to normal at once.
+  * Selling (`discharge`) stops at once: it only runs at a power the plan
+    gives, so it never stays on after the plan or the charge says stop.
 
   Pure.
   """
@@ -68,7 +70,8 @@ defmodule OpgewektAgent.Control.Stability do
       is_nil(current) or mode == current ->
         {decision, remember(st, mode, now, decision, quarter)}
 
-      decision.edge_mode in [:fallback, :safe_stop] or rank(mode) < rank(current) ->
+      decision.edge_mode in [:fallback, :safe_stop] or rank(mode) < rank(current) or
+          current == "discharge" ->
         {decision, remember(st, mode, now, decision, quarter)}
 
       settling?(st, now) or DateTime.diff(now, st.since) < @dwell_s ->
