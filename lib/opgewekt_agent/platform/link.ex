@@ -39,7 +39,8 @@ defmodule OpgewektAgent.Platform.Link do
   `:status`, `:registration` (a module with `register/3`), `:serial_files`,
   `:telemetry` and `:events` (their servers, nil for none), `:reply_timeout_ms`,
   `:state_fun` and `:available_fun` (Home Assistant, for live readings and
-  tests), `:updates_fun` (Home Assistant's update entities), `:backup_fun`
+  tests), `:updates_fun` (Home Assistant's update entities),
+  `:solar_forecast_fun` (Home Assistant's solar forecast), `:backup_fun`
   (makes a backup, default `OpgewektAgent.Backup.run/2`), `:activate` (runs a mode script, default `OpgewektAgent.HA.activate/1`),
   `:task_supervisor`, `:mode_test` (timings for `BatteryModes`),
   `:test_mode` (Slipstream's test mode, see `Slipstream.SocketTest`) and
@@ -75,6 +76,8 @@ defmodule OpgewektAgent.Platform.Link do
         state_fun: Keyword.get(opts, :state_fun, &OpgewektAgent.HA.state/1),
         available_fun: Keyword.get(opts, :available_fun, &OpgewektAgent.HA.available?/0),
         updates_fun: Keyword.get(opts, :updates_fun, &OpgewektAgent.HA.updates/0),
+        solar_forecast_fun:
+          Keyword.get(opts, :solar_forecast_fun, fn -> OpgewektAgent.SolarForecast.latest() end),
         # Makes and uploads a backup (OpgewektAgent.Backup.run/2); {monitor, id} while it runs
         backup_fun: Keyword.get(opts, :backup_fun, &OpgewektAgent.Backup.run/2),
         backup_task: nil,
@@ -411,6 +414,19 @@ defmodule OpgewektAgent.Platform.Link do
       else: {:noreply, socket}
   end
 
+  # Home Assistant's solar forecast changed, or it is time to send it again
+  def handle_info({:solar_forecast, :changed}, socket) do
+    if socket.assigns.session && joined?(socket, Session.topic(socket.assigns.session)),
+      do: {:noreply, perform(socket, [:send_solar_forecast])},
+      else: {:noreply, socket}
+  end
+
+  def handle_info({:perform, action}, socket) do
+    if socket.assigns.session && joined?(socket, Session.topic(socket.assigns.session)),
+      do: {:noreply, perform(socket, [action])},
+      else: {:noreply, socket}
+  end
+
   # A battery_modes test finished
   def handle_info({ref, {status, result}}, socket) when is_reference(ref) do
     case find_mode_test(socket, ref) do
@@ -582,6 +598,31 @@ defmodule OpgewektAgent.Platform.Link do
       _ ->
         socket
     end
+  end
+
+  defp perform_one(:send_solar_forecast, socket) do
+    case socket.assigns.session do
+      %Session{site_id: site_id} when is_binary(site_id) ->
+        case socket.assigns.solar_forecast_fun.() do
+          %{hash: hash, forecasts: forecasts} ->
+            perform_one(
+              {:push, "solar_forecast", %{"hash" => hash, "forecasts" => forecasts}},
+              socket
+            )
+
+          nil ->
+            # Sent once Home Assistant answers ({:solar_forecast, :changed})
+            socket
+        end
+
+      _ ->
+        socket
+    end
+  end
+
+  defp perform_one({:later, ms, action}, socket) do
+    Process.send_after(self(), {:perform, action}, ms)
+    socket
   end
 
   defp perform_one({:run_backup, %{"backup_id" => id} = run}, socket) do

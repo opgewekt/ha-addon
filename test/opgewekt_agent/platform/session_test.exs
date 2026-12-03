@@ -66,7 +66,15 @@ defmodule OpgewektAgent.Platform.SessionTest do
     assert [{:claim, nil}] = stores(actions)
     assert :send_inventory in actions
     assert :send_updates in actions
+    assert :send_solar_forecast in actions
     assert :deliver in actions
+  end
+
+  test "a solar forecast the platform ignored (too soon) goes again later", %{session: session} do
+    assert {_, [{:later, 65_000, :send_solar_forecast}]} =
+             Session.reply(session, "solar_forecast", {:ok, %{"ignored" => true}})
+
+    assert {_, []} = Session.reply(session, "solar_forecast", {:ok, %{"stored" => 96}})
   end
 
   test "a live request asks for readings at a bounded rate", %{session: session} do
@@ -85,11 +93,13 @@ defmodule OpgewektAgent.Platform.SessionTest do
     {_session, actions} = Session.joined(session, %{"site_id" => "s1"}, @now)
     assert :send_inventory in actions
     assert :send_updates in actions
+    assert :send_solar_forecast in actions
     assert :deliver in actions
 
     {_session, actions} = Session.joined(session, %{"site_id" => nil}, @now)
     refute :send_inventory in actions
     refute :send_updates in actions
+    refute :send_solar_forecast in actions
     refute :deliver in actions
 
     {_session, actions} = Session.handle(session, "inventory_request", %{})

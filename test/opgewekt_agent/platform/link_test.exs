@@ -103,6 +103,27 @@ defmodule OpgewektAgent.Platform.LinkTest do
     assert_push("box:box-1", "updates", %{"hash" => "h2"})
   end
 
+  test "a linked box sends Home Assistant's solar forecast on join and when it changes", c do
+    report = %{
+      hash: "s1",
+      forecasts: [%{"entry_id" => "e1", "domain" => "forecast_solar", "wh_hours" => %{}}]
+    }
+
+    :persistent_term.put({__MODULE__, :solar}, report)
+
+    client =
+      c.start_link.(solar_forecast_fun: fn -> :persistent_term.get({__MODULE__, :solar}) end)
+
+    accept_connect(client)
+    assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+    assert_push("box:box-1", "solar_forecast", %{"hash" => "s1", "forecasts" => [_]})
+
+    :persistent_term.put({__MODULE__, :solar}, %{report | hash: "s2"})
+    send(client, {:solar_forecast, :changed})
+    assert_push("box:box-1", "solar_forecast", %{"hash" => "s2"})
+  end
+
   test "makes a backup when asked and reports a failure", c do
     test_pid = self()
 

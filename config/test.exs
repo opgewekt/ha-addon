@@ -11,4 +11,5 @@ config :opgewekt_agent,
   platform_link: false,
   status_page: false,
   telemetry: false,
-  control_loop: false
+  control_loop: false,
+  solar_forecast: false

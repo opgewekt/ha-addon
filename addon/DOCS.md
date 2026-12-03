@@ -12,6 +12,12 @@ charger) to Opgewekt, which plans when to charge, discharge and consume.
    UI" on the add-on page). It shows a **claim code**. Enter it on the
    installation's page in the Opgewekt portal to link this box. The code
    renews itself before it expires.
+4. For the solar forecast: add the **Forecast.Solar** integration (one
+   entry per roof side, with its orientation, tilt and peak power) and
+   link it to the solar panels in Settings → Dashboards → Energy
+   ("Forecast production"). Opgewekt plans with that forecast and corrects
+   it with what the panels actually produce. Without it, Opgewekt counts on
+   the last days' production.
 
 The panel also shows whether the box is connected to Opgewekt and to Home
 Assistant, which configuration and plan it has, the readings of the mapped
@@ -36,6 +42,8 @@ a wrong secret).
   firmware, with the version installed and the newest one. Opgewekt keeps a
   history of the installed versions, to trace when a problem began. It
   doesn't install anything.
+- Home Assistant's solar forecast (what the Energy dashboard shows), when
+  it changes, at most every 15 minutes.
 - Events for the installation's activity log: the add-on starting, Home
   Assistant being unreachable for over a minute, and a mapped entity
   without a value for over a minute (and when each is back).

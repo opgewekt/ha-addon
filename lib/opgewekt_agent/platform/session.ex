@@ -14,6 +14,9 @@ defmodule OpgewektAgent.Platform.Session do
     * `{:log, level, text}` - log a line
     * `:send_inventory` - send Home Assistant's inventory, if it has one
     * `:send_updates` - send Home Assistant's update entities, once settled
+    * `:send_solar_forecast` - send Home Assistant's solar forecast, if it
+      has one (`OpgewektAgent.SolarForecast`)
+    * `{:later, ms, action}` - carry out `action` after `ms`
     * `:deliver` - send buffered telemetry and events (the box is linked)
     * `{:live, interval_ms, duration_ms}` - send live readings every
       `interval_ms` for the next `duration_ms`
@@ -56,6 +59,8 @@ defmodule OpgewektAgent.Platform.Session do
           | {:log, :info | :warning | :error, String.t()}
           | :send_inventory
           | :send_updates
+          | :send_solar_forecast
+          | {:later, pos_integer(), action()}
           | :deliver
           | {:live, pos_integer(), pos_integer()}
           | {:run_reading_test, map()}
@@ -109,7 +114,8 @@ defmodule OpgewektAgent.Platform.Session do
   end
 
   @doc """
-  Handles the join reply. A claimed box sends its inventory and updates; an unclaimed
+  Handles the join reply. A claimed box sends its inventory, updates and
+  solar forecast; an unclaimed
   box renews its claim code when it has none or it expires soon.
   """
   @spec joined(t(), map(), DateTime.t()) :: {t(), [action()]}
@@ -122,7 +128,10 @@ defmodule OpgewektAgent.Platform.Session do
        {:log, :info, "Connected to the platform" <> linked(session)}
      ] ++
        renew_claim(session, now) ++
-       if(session.site_id, do: [:send_inventory, :send_updates, :deliver], else: [])}
+       if(session.site_id,
+         do: [:send_inventory, :send_updates, :send_solar_forecast, :deliver],
+         else: []
+       )}
   end
 
   defp linked(%__MODULE__{site_id: nil}), do: ", not linked to an installation yet"
@@ -156,6 +165,10 @@ defmodule OpgewektAgent.Platform.Session do
      [{:store, :claim, claim}, {:status, %{claim: claim}}, {:log, :info, "New claim code"}]}
   end
 
+  # The platform takes one a minute: send the current one again later
+  def reply(session, "solar_forecast", {:ok, %{"ignored" => true}}),
+    do: {session, [{:later, 65_000, :send_solar_forecast}]}
+
   def reply(session, event, {:error, %{"reason" => reason} = error}) do
     {session,
      [
@@ -176,6 +189,7 @@ defmodule OpgewektAgent.Platform.Session do
        {:log, :info, "Linked to installation #{site_id}"},
        :send_inventory,
        :send_updates,
+       :send_solar_forecast,
        :deliver
      ]}
   end
