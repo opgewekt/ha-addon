@@ -204,6 +204,94 @@ defmodule OpgewektAgent.ControlTest do
     assert written == Enum.sort(written, :desc)
   end
 
+  test "sells: discharges at the planned power down to the slot's target", c do
+    config =
+      update_in(config(), ["payload", "assets"], fn [meter, battery] ->
+        [
+          meter,
+          put_in(battery, ["entities", "mode_discharge"], %{
+            "entity_id" => "script.discharge",
+            "direction" => "write"
+          })
+        ]
+      end)
+
+    selling = fn watts ->
+      update_in(plan(), ["slots"], fn slots ->
+        Enum.map(slots, fn slot ->
+          %{
+            slot
+            | "battery" => %{
+                "allow_grid_charge" => false,
+                "soc_target_pct" => 40.0,
+                "max_discharge_w" => watts,
+                "discharge_w" => watts
+              }
+          }
+        end)
+      end)
+    end
+
+    :ok = Store.put(c.store, :config, config)
+    :ok = Store.put(c.store, :plan, selling.(6_000.0))
+    c.set.(grid: -5_000, charge: 0, discharge: 6_000, soc: 80)
+    control = c.start.("on")
+
+    assert %{mode: "discharge", reason: "plan", power_w: 6_000} = Control.tick(control)
+    assert_received {:variables, "script.discharge", %{"power_w" => 6_000}}
+
+    # A new plan with less to sell: written at once
+    :ok = Store.put(c.store, :plan, selling.(3_000.0))
+    c.later.(10)
+    assert %{mode: "discharge", power_w: 3_000} = Control.tick(control)
+    assert_received {:variables, "script.discharge", %{"power_w" => 3_000}}
+
+    # At the slot's target the battery only covers the house again
+    c.set.(soc: 40)
+    c.later.(10)
+    assert %{mode: "normal", power_w: nil} = Control.tick(control)
+    assert_received {:activated, "script.normal"}
+  end
+
+  test "sells with a grid-target battery: the export target is the power minus the house", c do
+    config =
+      update_in(config(), ["payload", "assets"], fn [meter, battery] ->
+        battery =
+          battery
+          |> Map.put("specs", %{"charges_to_grid_target" => true})
+          |> put_in(["entities", "mode_discharge"], %{
+            "entity_id" => "script.discharge",
+            "direction" => "write"
+          })
+
+        [meter, battery]
+      end)
+
+    plan =
+      update_in(plan(), ["slots"], fn slots ->
+        Enum.map(slots, fn slot ->
+          %{
+            slot
+            | "battery" => %{
+                "soc_target_pct" => 40.0,
+                "max_discharge_w" => 6_000.0,
+                "discharge_w" => 6_000.0
+              }
+          }
+        end)
+      end)
+
+    :ok = Store.put(c.store, :config, config)
+    :ok = Store.put(c.store, :plan, plan)
+    # House 1.2 kW with the battery idle
+    c.set.(grid: 1_200, charge: 0, discharge: 0, soc: 80)
+    control = c.start.("on")
+
+    assert %{mode: "discharge", power_w: 6_000, export_w: 4_800} = Control.tick(control)
+
+    assert_received {:variables, "script.discharge", %{"power_w" => 6_000, "export_w" => 4_800}}
+  end
+
   test "dry_run decides and records, but writes nothing", c do
     :ok = Store.put(c.store, :config, config())
     :ok = Store.put(c.store, :plan, plan())

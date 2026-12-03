@@ -42,7 +42,13 @@
 #   mode_hold_discharge -> script.opgewekt_battery_hold_discharge
 #   mode_charge         -> script.opgewekt_battery_charge
 #   mode_hold_charge    -> script.opgewekt_battery_hold_charge
-# (this inverter has no discharge-to-grid mode).
+#   mode_discharge      -> script.opgewekt_battery_discharge
+#
+# Selling mirrors charging: the inverter holds the grid at an export target
+# (GridWSpt positive = export), so the house goes first and the battery
+# delivers the house plus the target. The add-on passes the target as
+# `export_w` (the planned discharge minus what the house takes). Not yet
+# confirmed on the trial house: run the battery_modes test before selling.
 
 modbus:
   - name: opgewekt_sma
@@ -83,7 +89,7 @@ script:
       discharge_max_w:
         description: "CmpBMS.BatDschMaxW, maximum discharge power (W)"
       grid_setpoint_w:
-        description: "CmpBMS.GridWSpt, grid exchange target (W, negative = import); 0 when left out"
+        description: "CmpBMS.GridWSpt, grid exchange target (W, negative = import, positive = export); 0 when left out"
     variables:
       slave: 3 # the inverter's Modbus unit id
     sequence:
@@ -190,3 +196,24 @@ script:
           charge_max_w: 0
           discharge_min_w: 0
           discharge_max_w: *max_discharge_w
+
+  # Selling: the inverter holds the grid at an export target, the house goes
+  # first and the battery delivers the rest. No charging
+  opgewekt_battery_discharge:
+    alias: "Opgewekt: battery discharge to the grid"
+    description: "Discharges the battery to the grid, holding the grid export at a target."
+    mode: queued
+    fields:
+      export_w:
+        description: "Grid export to hold (W); set by the add-on"
+        example: 4800
+    sequence:
+      - action: script.opgewekt_sma_battery_write
+        data:
+          op_mode: 2424
+          charge_min_w: 0
+          charge_max_w: 0
+          discharge_min_w: 0
+          discharge_max_w: *max_discharge_w
+          # Without a target (a commissioning test): 1000 W to the grid
+          grid_setpoint_w: "{{ export_w | default(1000) | int }}"

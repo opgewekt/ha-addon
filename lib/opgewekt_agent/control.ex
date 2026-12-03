@@ -95,6 +95,8 @@ defmodule OpgewektAgent.Control do
       written_at: nil,
       # The grid target last written with charge (a grid-target battery)
       written_grid_w: nil,
+      written_power_w: nil,
+      written_export_w: nil,
       decision: nil,
       edge_mode: nil,
       grid_seen_at: now,
@@ -216,7 +218,11 @@ defmodule OpgewektAgent.Control do
             now
           )
 
-        decision = Map.put(decision, :grid_w, grid_target_w(decision, battery, input))
+        decision =
+          decision
+          |> Map.put(:grid_w, grid_target_w(decision, battery, input))
+          |> Map.put(:power_w, Decision.discharge_power_w(decision, input))
+          |> then(&Map.put(&1, :export_w, export_target_w(&1, battery, input)))
 
         paused? = battery.asset["id"] in state.paused
 
@@ -262,6 +268,15 @@ defmodule OpgewektAgent.Control do
        do: round(Decision.charge_target_w(input))
 
   defp grid_target_w(_decision, _battery, _input), do: nil
+
+  # Selling with a grid-target battery (SMA's GridWSpt): the export to hold,
+  # the planned discharge minus what the house takes with the battery idle.
+  # Rounded to 100 W so a busy house doesn't rewrite it every cycle
+  defp export_target_w(%{power_w: power_w}, %{grid_target: true}, input)
+       when is_number(power_w),
+       do: round(max(power_w - max(input.idle_grid_w || 0, 0), 0) / 100) * 100
+
+  defp export_target_w(_decision, _battery, _input), do: nil
 
   defp grid_reading(config, state) do
     if state.available_fun.() do
@@ -584,8 +599,9 @@ defmodule OpgewektAgent.Control do
     # A grid target that moved (the quarter hour's room changed) is written
     # at once, not only with the keep-alive
     target_moved? =
-      is_number(decision[:grid_w]) and
-        (is_nil(state.written_grid_w) or abs(decision.grid_w - state.written_grid_w) >= 250)
+      moved?(decision[:grid_w], state.written_grid_w) or
+        moved?(decision[:power_w], state.written_power_w) or
+        moved?(decision[:export_w], state.written_export_w)
 
     cond do
       untouched? ->
@@ -599,6 +615,11 @@ defmodule OpgewektAgent.Control do
     end
   end
 
+  defp moved?(target, written) when is_number(target),
+    do: is_nil(written) or abs(target - written) >= 250
+
+  defp moved?(_target, _written), do: false
+
   defp write(state, mode, decision, battery, now, changed?) do
     entity = battery.entities[mode]
 
@@ -606,7 +627,7 @@ defmodule OpgewektAgent.Control do
     restore = if mode == "normal", do: nil, else: %{"entity_id" => battery.entities["normal"]}
     :ok = Store.put(state.store, :restore, restore)
 
-    case run_mode(state, entity, decision[:grid_w]) do
+    case run_mode(state, entity, decision) do
       :ok ->
         if changed? do
           Logger.info("Battery in #{mode}#{target_text(decision)} (#{decision.reason})")
@@ -619,7 +640,14 @@ defmodule OpgewektAgent.Control do
           )
         end
 
-        %{state | applied: mode, written_at: now, written_grid_w: decision[:grid_w]}
+        %{
+          state
+          | applied: mode,
+            written_at: now,
+            written_grid_w: decision[:grid_w],
+            written_power_w: decision[:power_w],
+            written_export_w: decision[:export_w]
+        }
 
       {:error, reason} ->
         Logger.error("Can't put the battery in #{mode}: #{inspect(reason)}")
@@ -627,10 +655,14 @@ defmodule OpgewektAgent.Control do
     end
   end
 
-  # A mode script with the grid target as its field `grid_w`, when there is
-  # one
-  defp run_mode(state, entity, grid_w) do
-    variables = if is_number(grid_w), do: %{"grid_w" => grid_w}, else: %{}
+  # A mode script with the grid target as its field `grid_w`, the discharge
+  # power as `power_w` and the export target as `export_w`, when there are
+  defp run_mode(state, entity, decision) do
+    variables =
+      for key <- [:grid_w, :power_w, :export_w],
+          is_number(decision[key]),
+          into: %{},
+          do: {Atom.to_string(key), decision[key]}
 
     if is_function(state.activate, 2),
       do: state.activate.(entity, variables),
@@ -640,12 +672,18 @@ defmodule OpgewektAgent.Control do
   defp target_text(%{grid_w: grid_w}) when is_number(grid_w),
     do: " to a grid target of #{grid_w} W"
 
+  defp target_text(%{power_w: power_w}) when is_number(power_w),
+    do: " at #{power_w} W"
+
   defp target_text(_decision), do: ""
 
   defp mode_payload(from, decision, dry_run?) do
     %{"from" => from, "to" => decision.mode, "reason" => decision.reason, "dry_run" => dry_run?}
     |> then(
       &if(is_number(decision[:grid_w]), do: Map.put(&1, "grid_w", decision.grid_w), else: &1)
+    )
+    |> then(
+      &if(is_number(decision[:power_w]), do: Map.put(&1, "power_w", decision.power_w), else: &1)
     )
   end
 

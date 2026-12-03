@@ -56,6 +56,8 @@ script:
         description: "normal, hold_discharge, charge or discharge"
       grid_w:
         description: "Grid import to hold while charging (W); without it the battery charges at test_charge_w"
+      power_w:
+        description: "Discharge power when selling (W); without it the battery discharges at test_discharge_w"
     variables:
       hub: solinteg_omvormer # the Modbus hub of the inverter
       slave: 255 # the inverter's Modbus unit id
@@ -65,6 +67,7 @@ script:
       max_power_w: 10000 # maximum charge and discharge power (W)
       export_limit_w: 20000 # maximum grid export (W)
       test_charge_w: 1000 # charge power without a grid target (W)
+      test_discharge_w: 1000 # discharge power without a planned power (W)
       # What the house takes from the grid with the battery idle (W,
       # negative = solar surplus)
       house_w: "{{ states(battery_power) | float(0) - states(grid_power) | float(0) }}"
@@ -74,7 +77,8 @@ script:
         {% elif battery_mode == 'charge' %}
           {{ 0 - test_charge_w }}
         {% elif battery_mode == 'discharge' %}
-          {{ [[max_power_w, export_limit_w + house_w] | min, 0] | max }}
+          {% set wanted = (power_w | float(0)) if power_w is defined else test_discharge_w %}
+          {{ [[wanted, max_power_w, export_limit_w + house_w] | min, 0] | max }}
         {% elif battery_mode == 'hold_discharge' %}
           {{ [house_w + 100, 0] | min if house_w < 0 else 0 }}
         {% else %}
@@ -154,12 +158,27 @@ script:
             data:
               battery_mode: charge
 
-  # Discharges at the maximum power, within the export limit
+  # Selling: discharges at the planned power (the house takes its share,
+  # the grid the rest), within the maximum power and the export limit
   opgewekt_battery_discharge:
     alias: "Opgewekt: battery discharge to the grid"
-    description: "Discharges the battery to the grid at the maximum power, within the export limit."
+    description: "Discharges the battery at a set power, within the maximum power and the export limit."
     mode: queued
+    fields:
+      power_w:
+        description: "Discharge power (W); set by the add-on"
+        example: 6000
     sequence:
-      - action: script.opgewekt_solinteg_battery
-        data:
-          battery_mode: discharge
+      - if:
+          - condition: template
+            value_template: "{{ power_w is defined }}"
+        then:
+          - action: script.opgewekt_solinteg_battery
+            data:
+              battery_mode: discharge
+              power_w: "{{ power_w }}"
+        # Without a power (the commissioning test): a fixed, small discharge
+        else:
+          - action: script.opgewekt_solinteg_battery
+            data:
+              battery_mode: discharge
