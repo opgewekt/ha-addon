@@ -149,6 +149,46 @@ defmodule OpgewektAgent.Platform.LinkTest do
     })
   end
 
+  test "installs an update when asked and reports how it went", c do
+    test_pid = self()
+
+    install_fun = fn install ->
+      send(test_pid, {:install, install["entity_id"]})
+
+      case install["install_id"] do
+        "i1" -> :installed
+        "i2" -> {:error, "No space left"}
+        "i3" -> :unknown
+      end
+    end
+
+    client = c.start_link.(install_fun: install_fun)
+    accept_connect(client)
+    assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+    push(client, "box:box-1", "update_install", %{"install_id" => "i1", "entity_id" => "update.a"})
+
+    assert_receive {:install, "update.a"}
+
+    assert_push("box:box-1", "update_install_result", %{
+      "install_id" => "i1",
+      "status" => "installed"
+    })
+
+    push(client, "box:box-1", "update_install", %{"install_id" => "i2", "entity_id" => "update.b"})
+
+    assert_push("box:box-1", "update_install_result", %{
+      "install_id" => "i2",
+      "status" => "failed",
+      "reason" => "No space left"
+    })
+
+    push(client, "box:box-1", "update_install", %{"install_id" => "i3", "entity_id" => "update.c"})
+
+    assert_receive {:install, "update.c"}
+    refute_push("box:box-1", "update_install_result", %{"install_id" => "i3"})
+  end
+
   test "a released box forgets everything and registers again",
        %{store: store, status: status} = c do
     client = c.start_link.([])

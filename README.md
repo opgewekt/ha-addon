@@ -86,6 +86,7 @@ open http://localhost:8099        # the status page with the claim code
 | `OpgewektAgent.Backup` | Backups for the platform: Supervisor backup, upload in parts with resume (`.SupervisorAPI`, `OpgewektAgent.HTTP`) |
 | `OpgewektAgent.HA.SolarForecast`, `OpgewektAgent.SolarForecast` | Home Assistant's solar forecast (`energy/solar_forecast`), polled every 15 minutes, for the platform's planning |
 | `OpgewektAgent.HA.Updates` | Home Assistant's `update.*` entities (Core, OS, add-ons, firmware) for the platform's version history |
+| `OpgewektAgent.UpdateInstall` | Installs an update the platform asks for (`update.install`, with a backup when supported) |
 | `OpgewektAgent.HA.Reading` | Home Assistant states to platform units (scale, invert); missing is never 0 |
 | `OpgewektAgent.Status`, `.Status.Page` | The status page through Home Assistant ingress (port 8099) |
 

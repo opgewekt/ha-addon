@@ -26,6 +26,8 @@ defmodule OpgewektAgent.Platform.Session do
       (`OpgewektAgent.Commissioning.BatteryModes`), only with `control` on
     * `{:cancel_test, test_id}` - stop a running test
     * `{:run_backup, run}` - make and upload a backup (`OpgewektAgent.Backup`)
+    * `{:run_install, install}` - install an update through Home Assistant
+      (`OpgewektAgent.UpdateInstall`) and report it with `install_finished/3`
     * `:reregister` - the box was released: forget the token, register again
 
   Until the control loop exists (M19) the box doesn't steer anything: it
@@ -48,6 +50,8 @@ defmodule OpgewektAgent.Platform.Session do
     edge_mode: "unknown",
     running_tests: MapSet.new(),
     running_backup: nil,
+    # Update entities being installed
+    running_installs: MapSet.new(),
     finished_tests: %{}
   ]
 
@@ -67,6 +71,7 @@ defmodule OpgewektAgent.Platform.Session do
           | {:run_mode_test, map()}
           | {:cancel_test, String.t()}
           | {:run_backup, map()}
+          | {:run_install, map()}
           | :reregister
 
   @protocol 1
@@ -290,6 +295,21 @@ defmodule OpgewektAgent.Platform.Session do
     end
   end
 
+  # Sent again after every join while the platform hasn't seen it start.
+  # One install per entity at a time.
+  def handle(session, "update_install", %{"install_id" => id, "entity_id" => entity_id} = install)
+      when is_binary(id) and is_binary(entity_id) do
+    if MapSet.member?(session.running_installs, entity_id) do
+      {session, []}
+    else
+      {%{session | running_installs: MapSet.put(session.running_installs, entity_id)},
+       [
+         {:log, :info, "Installing #{entity_id} #{install["version"]} for the platform"},
+         {:run_install, install}
+       ]}
+    end
+  end
+
   def handle(session, "inventory_request", _payload),
     do: {session, [{:log, :info, "Inventory requested"}, :send_inventory, :send_updates]}
 
@@ -315,6 +335,35 @@ defmodule OpgewektAgent.Platform.Session do
            {:push, "backup_failed",
             %{"backup_id" => id, "reason" => String.slice(reason, 0, 200)}}
          ]}
+    end
+  end
+
+  @doc """
+  An update install ended (`OpgewektAgent.UpdateInstall.run/2`): reports it
+  to the platform, except when Home Assistant gave no answer.
+  """
+  @spec install_finished(t(), map(), OpgewektAgent.UpdateInstall.result()) :: {t(), [action()]}
+  def install_finished(session, %{"install_id" => id, "entity_id" => entity_id}, result) do
+    session = %{session | running_installs: MapSet.delete(session.running_installs, entity_id)}
+
+    case result do
+      :installed ->
+        {session,
+         [
+           {:log, :info, "Installed #{entity_id}"},
+           {:push, "update_install_result", %{"install_id" => id, "status" => "installed"}}
+         ]}
+
+      {:error, reason} ->
+        {session,
+         [
+           {:log, :warning, "Installing #{entity_id} failed: #{reason}"},
+           {:push, "update_install_result",
+            %{"install_id" => id, "status" => "failed", "reason" => String.slice(reason, 0, 200)}}
+         ]}
+
+      :unknown ->
+        {session, [{:log, :info, "Installing #{entity_id}: no answer, the update entity tells"}]}
     end
   end
 

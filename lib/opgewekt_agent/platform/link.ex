@@ -41,7 +41,8 @@ defmodule OpgewektAgent.Platform.Link do
   `:state_fun` and `:available_fun` (Home Assistant, for live readings and
   tests), `:updates_fun` (Home Assistant's update entities),
   `:solar_forecast_fun` (Home Assistant's solar forecast), `:backup_fun`
-  (makes a backup, default `OpgewektAgent.Backup.run/2`), `:activate` (runs a mode script, default `OpgewektAgent.HA.activate/1`),
+  (makes a backup, default `OpgewektAgent.Backup.run/2`), `:install_fun`
+  (installs an update, default `OpgewektAgent.UpdateInstall.run/1`), `:activate` (runs a mode script, default `OpgewektAgent.HA.activate/1`),
   `:task_supervisor`, `:mode_test` (timings for `BatteryModes`),
   `:test_mode` (Slipstream's test mode, see `Slipstream.SocketTest`) and
   `:name`.
@@ -81,6 +82,7 @@ defmodule OpgewektAgent.Platform.Link do
         # Makes and uploads a backup (OpgewektAgent.Backup.run/2); {monitor, id} while it runs
         backup_fun: Keyword.get(opts, :backup_fun, &OpgewektAgent.Backup.run/2),
         backup_task: nil,
+        install_fun: Keyword.get(opts, :install_fun, &OpgewektAgent.UpdateInstall.run/1),
         # Live readings while someone watches: until (monotonic ms), every (ms)
         live_until: nil,
         live_interval: 2_000,
@@ -457,6 +459,12 @@ defmodule OpgewektAgent.Platform.Link do
     {:noreply, perform(assign(socket, :session, session), actions)}
   end
 
+  # An update install ended
+  def handle_info({:install_finished, install, result}, socket) do
+    {session, actions} = Session.install_finished(socket.assigns.session, install, result)
+    {:noreply, perform(assign(socket, :session, session), actions)}
+  end
+
   # The backup task crashed
   def handle_info(
         {:DOWN, ref, :process, _pid, reason},
@@ -642,6 +650,28 @@ defmodule OpgewektAgent.Platform.Link do
       end)
 
     assign(socket, :backup_task, {Process.monitor(pid), id})
+  end
+
+  # Home Assistant's call can take minutes, or never answer (Core restarts)
+  defp perform_one({:run_install, install}, socket) do
+    link = self()
+    install_fun = socket.assigns.install_fun
+
+    {:ok, _pid} =
+      Task.Supervisor.start_child(socket.assigns.task_supervisor, fn ->
+        result =
+          try do
+            install_fun.(install)
+          rescue
+            error ->
+              Logger.error("Update install crashed: #{Exception.message(error)}")
+              {:error, "crashed"}
+          end
+
+        send(link, {:install_finished, install, result})
+      end)
+
+    socket
   end
 
   defp perform_one({:run_reading_test, %{"test_id" => test_id} = run}, socket) do
