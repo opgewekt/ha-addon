@@ -40,8 +40,11 @@ a wrong secret).
 - What Home Assistant can update: Home Assistant itself, the operating
   system, the Supervisor, the add-ons, HACS repositories and device
   firmware, with the version installed and the newest one. Opgewekt keeps a
-  history of the installed versions, to trace when a problem began. It
-  doesn't install anything.
+  history of the installed versions, to trace when a problem began. When
+  an Opgewekt administrator asks for it in the portal, the add-on has Home
+  Assistant install one of these updates (with Home Assistant's backup
+  first, where it offers one), as if you pressed Install yourself. It never
+  installs anything on its own.
 - Home Assistant's solar forecast (what the Energy dashboard shows), when
   it changes, at most every 15 minutes.
 - Events for the installation's activity log: the add-on starting, Home
@@ -60,7 +63,9 @@ a wrong secret).
 
 The **Control** option decides whether the add-on may change anything:
 
-- `off` (default): it only reads. Tests that change a device are refused.
+- `off` (default): it only reads the devices. Tests that change a device
+  are refused. (Updates an administrator installs from the portal don't
+  depend on this option.)
 - `dry_run`: it decides, but only logs what it would change.
 - `on`: it controls the devices and runs the tests that change them, for
   example switching the battery between its modes for a few minutes and

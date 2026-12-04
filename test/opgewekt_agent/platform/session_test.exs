@@ -212,4 +212,32 @@ defmodule OpgewektAgent.Platform.SessionTest do
     {_session, actions} = Session.backup_finished(session, "b1", :ok)
     assert pushes(actions) == []
   end
+
+  test "installs one update per entity at a time and reports how it went", %{session: session} do
+    install = %{"install_id" => "i1", "entity_id" => "update.core", "version" => "2026.12.0"}
+    {session, actions} = Session.handle(session, "update_install", install)
+    assert {:run_install, ^install} = List.last(actions)
+    assert pushes(actions) == []
+
+    # Sent again after a reconnect: carries on
+    assert {^session, []} = Session.handle(session, "update_install", install)
+
+    {session, actions} = Session.install_finished(session, install, :installed)
+
+    assert [{"update_install_result", %{"install_id" => "i1", "status" => "installed"}}] =
+             pushes(actions)
+
+    assert MapSet.size(session.running_installs) == 0
+
+    {_session, actions} =
+      Session.install_finished(session, install, {:error, String.duplicate("x", 300)})
+
+    assert [{"update_install_result", %{"status" => "failed", "reason" => reason}}] =
+             pushes(actions)
+
+    assert String.length(reason) == 200
+
+    {_session, actions} = Session.install_finished(session, install, :unknown)
+    assert pushes(actions) == []
+  end
 end
