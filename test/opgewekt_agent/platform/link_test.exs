@@ -439,6 +439,30 @@ defmodule OpgewektAgent.Platform.LinkTest do
     end
   end
 
+  test "after a restart mid-test, the car's current goes back and a car the test started stops",
+       %{store: store} = c do
+    test_pid = self()
+
+    :ok =
+      Store.put(store, :restore, %{
+        "entity_id" => "number.limit",
+        "value" => 16,
+        "switch_off" => "switch.charge"
+      })
+
+    client =
+      c.start_link.(
+        available_fun: fn -> true end,
+        set_number: fn entity, value -> send(test_pid, {:set, entity, value}) && :ok end,
+        switch: fn entity, on? -> send(test_pid, {:switch, entity, on?}) && :ok end
+      )
+
+    assert_receive {:set, "number.limit", 16}
+    assert_receive {:switch, "switch.charge", false}
+    _ = :sys.get_state(client)
+    assert Store.get(store, :restore) == nil
+  end
+
   describe "telemetry and events" do
     setup %{store: store, dir: dir} do
       :ok =
