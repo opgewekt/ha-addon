@@ -99,6 +99,11 @@ also says "charging" at work or at a public charger. Link the charger's
 "vehicle connected" sensor (role `connected`) in the portal: the add-on
 then leaves a car that isn't plugged into your charger alone.
 
+The charger's test lowers the charging current for a moment and checks
+that the car follows. It needs a car plugged in: when the car doesn't
+charge, the add-on starts it for the test and stops it again afterwards
+(also after a restart mid-test), so the car is left as it was.
+
 A battery is controlled through a few Home Assistant scripts
 (`script.opgewekt_battery_*`) that Opgewekt provides for your inverter.
 After a test, a cancelled test or a restart, the add-on always puts the

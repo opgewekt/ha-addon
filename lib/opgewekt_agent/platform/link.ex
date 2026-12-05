@@ -43,6 +43,7 @@ defmodule OpgewektAgent.Platform.Link do
   `:solar_forecast_fun` (Home Assistant's solar forecast), `:backup_fun`
   (makes a backup, default `OpgewektAgent.Backup.run/2`), `:install_fun`
   (installs an update, default `OpgewektAgent.UpdateInstall.run/1`), `:activate` (runs a mode script, default `OpgewektAgent.HA.activate/1`),
+  `:set_number` and `:switch` (write a number or a switch, default `OpgewektAgent.HA`),
   `:task_supervisor`, `:mode_test` (timings for `BatteryModes`),
   `:test_mode` (Slipstream's test mode, see `Slipstream.SocketTest`) and
   `:name`.
@@ -89,6 +90,7 @@ defmodule OpgewektAgent.Platform.Link do
         live_timer: nil,
         activate: Keyword.get(opts, :activate, &OpgewektAgent.HA.activate/1),
         set_number: Keyword.get(opts, :set_number, &OpgewektAgent.HA.set_number/2),
+        switch: Keyword.get(opts, :switch, &OpgewektAgent.HA.switch/2),
         task_supervisor: Keyword.get(opts, :task_supervisor, OpgewektAgent.TaskSupervisor),
         mode_test: Keyword.get(opts, :mode_test, []),
         control_server: Keyword.get(opts, :control_server, OpgewektAgent.Control)
@@ -432,10 +434,16 @@ defmodule OpgewektAgent.Platform.Link do
   # A battery_modes test finished
   def handle_info({ref, {status, result}}, socket) when is_reference(ref) do
     case find_mode_test(socket, ref) do
-      {test_id, _test} ->
+      {test_id, test} ->
         Process.demonitor(ref, [:flush])
-        # The test ended in normal already; once more, and forget the restore
-        socket = restore_device(socket)
+
+        # The test ended in normal already; once more, and forget the
+        # restore. A car the test didn't start isn't stopped
+        socket =
+          if result["started"] == false,
+            do: put_back(socket, Map.delete(test.restore, "switch_off")),
+            else: restore_device(socket)
+
         {:noreply, finish_mode_test(socket, test_id, status, result)}
 
       nil ->
@@ -697,8 +705,20 @@ defmodule OpgewektAgent.Platform.Link do
         "ev_current_limit" ->
           with {:ok, entity} <- EvCurrentLimit.prepare(run) do
             case number_state(socket, entity) do
-              nil -> {:error, "no_current_limit"}
-              value -> {:ok, EvCurrentLimit, %{"entity_id" => entity, "value" => round(value)}}
+              nil ->
+                {:error, "no_current_limit"}
+
+              value ->
+                restore = %{"entity_id" => entity, "value" => round(value)}
+
+                # A car the test starts is stopped again, also after a restart
+                restore =
+                  case EvCurrentLimit.start_switch(run, socket.assigns.state_fun) do
+                    nil -> restore
+                    switch -> Map.put(restore, "switch_off", switch)
+                  end
+
+                {:ok, EvCurrentLimit, restore}
             end
           end
 
@@ -799,6 +819,7 @@ defmodule OpgewektAgent.Platform.Link do
       [
         activate: socket.assigns.activate,
         set_number: socket.assigns.set_number,
+        switch: socket.assigns.switch,
         state_fun: state_fun,
         power: reading.("power"),
         soc: reading.("soc"),
@@ -859,8 +880,12 @@ defmodule OpgewektAgent.Platform.Link do
          true <- socket.assigns.available_fun.() do
       result =
         case restore do
-          %{"value" => value} -> socket.assigns.set_number.(entity_id, value)
-          _ -> socket.assigns.activate.(entity_id)
+          %{"value" => value} ->
+            with :ok <- socket.assigns.set_number.(entity_id, value),
+                 do: switch_off(socket, restore["switch_off"])
+
+          _ ->
+            socket.assigns.activate.(entity_id)
         end
 
       case result do
@@ -875,6 +900,9 @@ defmodule OpgewektAgent.Platform.Link do
 
     socket
   end
+
+  defp switch_off(_socket, nil), do: :ok
+  defp switch_off(socket, switch), do: socket.assigns.switch.(switch, false)
 
   ## Live readings
 
