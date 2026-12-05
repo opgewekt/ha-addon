@@ -533,6 +533,14 @@ defmodule OpgewektAgent.Platform.Link do
     end
   end
 
+  # The controlled charger's state, from the control loop
+  defp ev_live(socket) do
+    case socket.assigns.control_server do
+      nil -> []
+      server -> if GenServer.whereis(server), do: OpgewektAgent.Control.ev_live(server), else: []
+    end
+  end
+
   defp schedule_heartbeat(socket) do
     socket = cancel_heartbeat(socket)
     timer = Process.send_after(self(), :heartbeat, socket.assigns.heartbeat_interval * 1_000)
@@ -881,7 +889,13 @@ defmodule OpgewektAgent.Platform.Link do
         |> OpgewektAgent.Telemetry.Sources.from_config()
         |> OpgewektAgent.Telemetry.Sources.live(socket.assigns.state_fun)
 
-      push(socket, Session.topic(session), "live", %{"readings" => readings})
+      payload =
+        case ev_live(socket) do
+          [] -> %{"readings" => readings}
+          ev -> %{"readings" => readings, "ev" => ev}
+        end
+
+      push(socket, Session.topic(session), "live", payload)
     end
 
     socket

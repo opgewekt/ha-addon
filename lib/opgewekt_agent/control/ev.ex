@@ -146,6 +146,58 @@ defmodule OpgewektAgent.Control.Ev do
     end
   end
 
+  @doc """
+  The charger's state for the platform's live readings (box protocol 4.6,
+  `ev`), without its `asset_id`: whether a car is plugged in here and
+  charges, its power (from its current when the charger has one) and the
+  schedule, in a window with the energy the car took in it.
+  """
+  def live(%__MODULE__{} = state, input) do
+    connected = Map.get(input, :connected)
+
+    plugged =
+      cond do
+        connected == false -> false
+        connected == true -> true
+        is_nil(input.status) or input.status in ["unavailable", "unknown"] -> nil
+        true -> input.status not in @unplugged
+      end
+
+    charging? = connected != false and input.status in @charging
+
+    live = %{
+      "status" => input.status,
+      "plugged" => plugged,
+      "charging" => charging?,
+      "power_w" => if(connected == false, do: nil, else: live_w(input))
+    }
+
+    case schedule_state(state, input) do
+      :no_schedule ->
+        Map.put(live, "schedule", "none")
+
+      :ignored ->
+        Map.put(live, "schedule", "ignored")
+
+      :outside_window ->
+        Map.put(live, "schedule", "outside_window")
+
+      {:in_window, until, delivered_wh, energy_wh} ->
+        Map.merge(live, %{
+          "schedule" => "in_window",
+          "until" => DateTime.to_iso8601(until),
+          "energy_wh" => energy_wh,
+          "delivered_wh" => Float.round(delivered_wh * 1.0, 1)
+        })
+    end
+  end
+
+  # The car's power, nil when neither its current nor the charger's power
+  # is known
+  defp live_w(%{actual_a: amps} = input) when is_number(amps), do: car_w(input) * 1.0
+  defp live_w(%{car_w: watts} = input) when is_number(watts), do: car_w(input) * 1.0
+  defp live_w(_input), do: nil
+
   # The window the schedule has now, or nil (also when it is ignored)
   defp active_window(%{schedule: %{follow: true, windows: windows}, now: now}) do
     Enum.find(windows, fn window ->

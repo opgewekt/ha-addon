@@ -58,6 +58,17 @@ defmodule OpgewektAgent.Control do
   @doc "Runs one control cycle now (tests; the loop runs every 10 s)."
   def tick(server \\ __MODULE__), do: GenServer.call(server, :tick)
 
+  @doc """
+  The controlled charger's state for the platform's live readings (box
+  protocol 4.6, `ev`) as of the last control cycle: a list with one map,
+  or empty without a controlled charger or Home Assistant.
+  """
+  def ev_live(server \\ __MODULE__) do
+    GenServer.call(server, :ev_live)
+  catch
+    :exit, _ -> []
+  end
+
   @doc "The edge mode for the heartbeat: `following_plan`, `fallback` or `unknown`."
   def edge_mode(server \\ __MODULE__) do
     GenServer.call(server, :edge_mode)
@@ -83,6 +94,8 @@ defmodule OpgewektAgent.Control do
       set_number: Keyword.get(opts, :set_number, &OpgewektAgent.HA.set_number/2),
       switch: Keyword.get(opts, :switch, &OpgewektAgent.HA.switch/2),
       ev: %Ev{},
+      # The charger's state for live readings (Ev.live/2), nil without one
+      ev_live: nil,
       stability: %Stability{},
       # Assets under a commissioning test: left alone
       paused: MapSet.new(),
@@ -147,6 +160,9 @@ defmodule OpgewektAgent.Control do
     state = cycle(state)
     {:reply, state.decision, state}
   end
+
+  def handle_call(:ev_live, _from, state),
+    do: {:reply, if(state.ev_live, do: [state.ev_live], else: []), state}
 
   def handle_call(:edge_mode, _from, %{control: "off"} = state), do: {:reply, "unknown", state}
 
@@ -301,7 +317,7 @@ defmodule OpgewektAgent.Control do
     charger = charger(config)
 
     if charger && charger["id"] in state.paused,
-      do: state,
+      do: %{state | ev_live: nil},
       else: ev_cycle(state, config, charger, now)
   end
 
@@ -334,13 +350,14 @@ defmodule OpgewektAgent.Control do
         }
 
         {ev, actions} = Ev.decide(state.ev, input)
-        state = %{state | ev: ev}
+        live = ev |> Ev.live(input) |> Map.put("asset_id", charger["id"])
+        state = %{state | ev: ev, ev_live: live}
 
         Enum.reduce(actions, state, &ev_action(&2, &1, entities, input))
         |> ev_status(input, ev)
 
       _ ->
-        state
+        %{state | ev_live: nil}
     end
   end
 
