@@ -271,4 +271,38 @@ defmodule OpgewektAgent.Control.EvTest do
     assert Ev.schedule_state(%Ev{}, input(now: at(-60))) == :outside_window
     assert {:in_window, _until, +0.0, 5_000} = Ev.schedule_state(%Ev{}, input([]))
   end
+
+  test "the charger's state for the platform's live readings" do
+    # In a window, charging: the energy the car took so far
+    {ev, _actions} = Ev.decide(%Ev{}, input(charging(10.0)))
+    {ev, _actions} = Ev.decide(ev, input(charging(10.0) ++ [now: at(36)]))
+
+    assert %{
+             "status" => "charging",
+             "plugged" => true,
+             "charging" => true,
+             "power_w" => 6_900.0,
+             "schedule" => "in_window",
+             "until" => "2026-11-28T22:45:00Z",
+             "energy_wh" => 5_000,
+             "delivered_wh" => 69.0
+           } = Ev.live(ev, input(charging(10.0) ++ [now: at(36)]))
+
+    # Outside the window, unplugged
+    assert %{"plugged" => false, "charging" => false, "schedule" => "outside_window"} =
+             live = Ev.live(%Ev{}, input(status: "disconnected", now: at(-60)))
+
+    refute Map.has_key?(live, "delivered_wh")
+
+    # At another charger: neither plugged in nor charging here, no power
+    assert %{"plugged" => false, "charging" => false, "power_w" => nil} =
+             Ev.live(%Ev{}, input(charging() ++ [connected: false]))
+
+    # No current, no power sensor; no plan
+    assert %{"power_w" => nil, "plugged" => nil, "schedule" => "none"} =
+             Ev.live(%Ev{}, input(status: nil, schedule: nil))
+
+    assert %{"schedule" => "ignored", "power_w" => 2_000.0} =
+             Ev.live(%Ev{}, input(car_w: 2_000, schedule: %{follow: false, windows: []}))
+  end
 end

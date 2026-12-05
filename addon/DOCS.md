@@ -36,7 +36,9 @@ a wrong secret).
   the box for up to 24 hours and sent when the connection is back.
 - While someone has the installation's overview open in the portal: the
   current power of the mapped devices (and the battery level) every 2
-  seconds, for the live energy flow. These aren't stored.
+  seconds, for the live energy flow, and the charger's state: whether a
+  car is plugged in and charging, and how much it took in its charging
+  window. These aren't stored.
 - What Home Assistant can update: Home Assistant itself, the operating
   system, the Supervisor, the add-ons, HACS repositories and device
   firmware, with the version installed and the newest one. Opgewekt keeps a

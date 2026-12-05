@@ -22,6 +22,19 @@ defmodule OpgewektAgent.Platform.LinkTest do
     end
   end
 
+  # Stands in for OpgewektAgent.Control: answers ev_live with its state
+  defmodule FakeControl do
+    use GenServer
+
+    def start_link(ev), do: GenServer.start_link(__MODULE__, ev)
+
+    @impl true
+    def init(ev), do: {:ok, ev}
+
+    @impl true
+    def handle_call(:ev_live, _from, ev), do: {:reply, ev, ev}
+  end
+
   setup %{tmp_dir: dir} do
     :persistent_term.put(FakeRegistration, self())
     store = start_supervised!({Store, data_dir: dir, name: nil})
@@ -259,6 +272,25 @@ defmodule OpgewektAgent.Platform.LinkTest do
 
     # Two seconds, one per second: then it stops
     refute_push("box:box-1", "live", _, 1_500)
+  end
+
+  test "sends the charger's state with the live readings", %{store: store} = c do
+    ev = %{"asset_id" => "ev", "charging" => true, "schedule" => "none"}
+    control = start_supervised!({FakeControl, [ev]})
+
+    client =
+      c.start_link.(
+        state_fun: fn _ -> nil end,
+        available_fun: fn -> true end,
+        control_server: control
+      )
+
+    :ok = Store.put(store, :config, %{"version" => 1, "payload" => %{"assets" => []}})
+    accept_connect(client)
+    assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+    push(client, "box:box-1", "live_request", %{"interval_s" => 1, "seconds" => 1})
+    assert_push("box:box-1", "live", %{"readings" => [], "ev" => [^ev]})
   end
 
   describe "battery modes" do

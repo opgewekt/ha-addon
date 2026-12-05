@@ -434,6 +434,31 @@ defmodule OpgewektAgent.ControlTest do
       refute_received {:switch, _, _}
     end
 
+    test "keeps the charger's state for live readings", c do
+      :ok = Store.put(c.store, :config, ev_config())
+      :ok = Store.put(c.store, :plan, ev_plan())
+      control = start_car(c, "stopped")
+      assert Control.ev_live(control) == []
+
+      Control.tick(control)
+
+      assert [
+               %{
+                 "asset_id" => "ev",
+                 "plugged" => true,
+                 "charging" => false,
+                 "power_w" => +0.0,
+                 "schedule" => "in_window",
+                 "energy_wh" => 5_000
+               }
+             ] = Control.ev_live(control)
+
+      # Under a test the charger is left alone, and so is its state
+      Control.pause(control, "ev")
+      Control.tick(control)
+      assert Control.ev_live(control) == []
+    end
+
     test "stops a car that charges outside its windows", c do
       :ok = Store.put(c.store, :config, ev_config())
       :ok = Store.put(c.store, :plan, ev_plan([{"2026-11-28T22:35:00Z", "2026-11-28T22:45:00Z"}]))
