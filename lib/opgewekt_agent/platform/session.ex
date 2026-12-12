@@ -40,6 +40,7 @@ defmodule OpgewektAgent.Platform.Session do
 
   defstruct [
     :box_id,
+    :name,
     :hardware_id,
     :site_id,
     :claim,
@@ -88,6 +89,7 @@ defmodule OpgewektAgent.Platform.Session do
   def new(%{"box_id" => box_id, "hardware_id" => hardware_id}, stored \\ %{}) do
     %__MODULE__{
       box_id: box_id,
+      name: stored[:name],
       hardware_id: hardware_id,
       claim: stored[:claim],
       config_version: get_in(stored, [:config, "version"]),
@@ -125,13 +127,16 @@ defmodule OpgewektAgent.Platform.Session do
   """
   @spec joined(t(), map(), DateTime.t()) :: {t(), [action()]}
   def joined(%__MODULE__{} = session, reply, now \\ DateTime.utc_now()) do
-    session = %{session | site_id: reply["site_id"]}
+    name = reply["name"] || session.name
+    store_name = if name != session.name, do: [{:store, :name, name}], else: []
+    session = %{session | site_id: reply["site_id"], name: name}
 
     {session,
-     [
-       {:status, %{connection: :connected, site_id: session.site_id}},
-       {:log, :info, "Connected to the platform" <> linked(session)}
-     ] ++
+     store_name ++
+       [
+         {:status, %{connection: :connected, site_id: session.site_id, name: name}},
+         {:log, :info, "Connected to the platform" <> linked(session)}
+       ] ++
        renew_claim(session, now) ++
        if(session.site_id,
          do: [:send_inventory, :send_updates, :send_solar_forecast, :deliver],

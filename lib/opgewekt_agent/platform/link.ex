@@ -107,7 +107,12 @@ defmodule OpgewektAgent.Platform.Link do
         files -> Identity.hardware_id(socket.assigns.store, files)
       end
 
-    status(socket, %{hardware_id: hardware_id, control: socket.assigns.options.control})
+    status(socket, %{
+      hardware_id: hardware_id,
+      name: Store.get(socket.assigns.store, :name),
+      control: socket.assigns.options.control
+    })
+
     socket = socket |> assign(:hardware_id, hardware_id) |> restore_device()
 
     case Store.get(socket.assigns.store, :credentials) do
@@ -140,7 +145,8 @@ defmodule OpgewektAgent.Platform.Link do
 
           :ok = Store.put(socket.assigns.store, :credentials, credentials)
           :ok = Store.put(socket.assigns.store, :claim, claim)
-          status(socket, %{claim: claim})
+          name = store_name(socket, registration["name"])
+          status(socket, %{claim: claim, name: name})
           connect_with(assign(socket, unavailable_attempts: 0), credentials)
 
         {:error, reason} ->
@@ -157,6 +163,15 @@ defmodule OpgewektAgent.Platform.Link do
       socket
     end
   end
+
+  # The name belongs to the Pi and survives registering again; an older
+  # platform doesn't send one
+  defp store_name(socket, name) when is_binary(name) do
+    :ok = Store.put(socket.assigns.store, :name, name)
+    name
+  end
+
+  defp store_name(socket, _name), do: Store.get(socket.assigns.store, :name)
 
   defp retry_registration(socket, reason) do
     {problem, delay, socket} =
@@ -202,6 +217,7 @@ defmodule OpgewektAgent.Platform.Link do
 
     session =
       Session.new(credentials, %{
+        name: Store.get(store, :name),
         claim: Store.get(store, :claim),
         config: Store.get(store, :config),
         plan: Store.get(store, :plan),

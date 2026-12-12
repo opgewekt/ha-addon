@@ -15,6 +15,7 @@ defmodule OpgewektAgent.Platform.LinkTest do
       {:ok,
        %{
          "box_id" => "box-1",
+         "name" => "opg-7k3m9x",
          "token" => "token-#{System.unique_integer([:positive])}",
          "claim_code" => "ABCD-EFGH",
          "claim_code_expires_at" => "2099-01-01T00:00:00Z"
@@ -74,7 +75,8 @@ defmodule OpgewektAgent.Platform.LinkTest do
 
     _ = :sys.get_state(client)
     assert %{"box_id" => "box-1", "token" => "token-" <> _} = Store.get(store, :credentials)
-    assert %{claim: %{"code" => "ABCD-EFGH"}} = Status.get(status)
+    assert %{claim: %{"code" => "ABCD-EFGH"}, name: "opg-7k3m9x"} = Status.get(status)
+    assert Store.get(store, :name) == "opg-7k3m9x"
   end
 
   test "a box with a token connects without registering again", %{store: store} = c do
@@ -89,6 +91,26 @@ defmodule OpgewektAgent.Platform.LinkTest do
     accept_connect(client)
     assert_join("box:box-9", %{"hardware_id" => "pi-1"}, :ok)
     refute_received {:registered, _, _, _}
+  end
+
+  test "a box registered before names learns its name on join",
+       %{store: store, status: status} = c do
+    :ok =
+      Store.put(store, :credentials, %{
+        "box_id" => "box-9",
+        "token" => "t",
+        "hardware_id" => "pi-1"
+      })
+
+    client = c.start_link.([])
+    accept_connect(client)
+    assert_join("box:box-9", _, {:ok, %{"site_id" => nil, "name" => "opg-abc123"}})
+    # Unclaimed without a claim code: it asks for one first
+    assert_push("box:box-9", "claim_code_renew", _)
+
+    _ = :sys.get_state(client)
+    assert Store.get(store, :name) == "opg-abc123"
+    assert %{name: "opg-abc123"} = Status.get(status)
   end
 
   test "stores a config and acknowledges it", %{store: store} = c do

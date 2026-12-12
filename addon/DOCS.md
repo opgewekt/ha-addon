@@ -12,7 +12,11 @@ charger) to Opgewekt, which plans when to charge, discharge and consume.
    UI" on the add-on page). It shows a **claim code**. Enter it on the
    installation's page in the Opgewekt portal to link this box. The code
    renews itself before it expires.
-4. For the solar forecast: add the **Forecast.Solar** integration (one
+4. The panel also shows the box's **name** (such as `opg-7k3m9x`). Set it
+   as Home Assistant's hostname in Settings → System → Network, before
+   connecting Tailscale, so the box has that name in the Tailscale
+   network too.
+5. For the solar forecast: add the **Forecast.Solar** integration (one
    entry per roof side, with its orientation, tilt and peak power) and
    link it to the solar panels in Settings → Dashboards → Energy
    ("Forecast production"). Opgewekt plans with that forecast and corrects
