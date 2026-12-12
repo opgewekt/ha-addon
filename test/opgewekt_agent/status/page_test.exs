@@ -39,4 +39,12 @@ defmodule OpgewektAgent.Status.PageTest do
     refute html =~ "ABCD-EFGH"
     assert html =~ "&lt;b&gt;bad&lt;/b&gt;"
   end
+
+  test "shows the box name once known" do
+    refute Page.render(@status) =~ "Box name"
+
+    html = Page.render(Map.put(@status, :name, "opg-7k3m9x"))
+    assert html =~ "Box name"
+    assert html =~ "opg-7k3m9x"
+  end
 end

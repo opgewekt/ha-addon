@@ -50,6 +50,19 @@ defmodule OpgewektAgent.Platform.SessionTest do
     assert Session.renew_claim(claimed, @now) == []
   end
 
+  test "stores the name from the join reply when it is new", %{session: session} do
+    {session, actions} =
+      Session.joined(session, %{"site_id" => nil, "name" => "opg-7k3m9x"}, @now)
+
+    assert session.name == "opg-7k3m9x"
+    assert [{:name, "opg-7k3m9x"}] = stores(actions)
+
+    {_session, actions} =
+      Session.joined(session, %{"site_id" => nil, "name" => "opg-7k3m9x"}, @now)
+
+    assert stores(actions) == []
+  end
+
   test "stores a renewed claim code", %{session: session} do
     reply = {:ok, %{"claim_code" => "WXYZ-2345", "expires_at" => "2026-11-29T12:00:00Z"}}
     {session, actions} = Session.reply(session, "claim_code_renew", reply)

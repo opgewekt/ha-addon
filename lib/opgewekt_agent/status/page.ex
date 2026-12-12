@@ -108,12 +108,13 @@ defmodule OpgewektAgent.Status.Page do
         .wait { background: #fff4d6; color: #7a5600; }
         .bad { background: #fde7e7; color: #9b1c1c; }
         .muted { color: #5b6b65; font-size: .9rem; }
+        .name { font: 600 1.1rem ui-monospace, monospace; }
       </style>
     </head>
     <body>
     <main>
       <h1>⚡ Opgewekt</h1>
-      #{claim_card(status)}#{problem_card(status)}
+      #{claim_card(status)}#{problem_card(status)}#{name_card(status)}
       <div class="card">
         <dl>
           <dt>Platform</dt><dd>#{connection_badge(status.connection)}</dd>
@@ -146,6 +147,21 @@ defmodule OpgewektAgent.Status.Page do
   end
 
   defp claim_card(_status), do: ""
+
+  # Set by hand as Home Assistant's hostname, which Tailscale uses as the
+  # machine name
+  defp name_card(%{name: name}) when is_binary(name) do
+    """
+    <div class="card">
+      <dl>
+        <dt>Box name</dt><dd><span class="name">#{escape(name)}</span></dd>
+      </dl>
+      <p class="muted">Use this as the Home Assistant hostname (Settings → System → Network) before connecting Tailscale.</p>
+    </div>
+    """
+  end
+
+  defp name_card(_status), do: ""
 
   defp problem_card(%{problem: nil}), do: ""
 

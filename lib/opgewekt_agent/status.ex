@@ -12,6 +12,7 @@ defmodule OpgewektAgent.Status do
     claim: nil,
     site_id: nil,
     box_id: nil,
+    name: nil,
     hardware_id: nil,
     config_version: nil,
     plan_version: nil,
