@@ -2,7 +2,8 @@ defmodule OpgewektAgent.Telemetry.Sources do
   @moduledoc """
   What telemetry samples: the read roles of the active devices in the
   applied config, at the decided rates (phase 2, decision 4): power every
-  10 s, state of charge and energy counters every 60 s.
+  10 s, state of charge, a battery's state of health and energy counters
+  every 60 s.
 
   Samples are taken on wall-clock slots (every 10 s, the minute slots are
   the ones at :00), so they line up across devices. Each sample is the
@@ -19,7 +20,7 @@ defmodule OpgewektAgent.Telemetry.Sources do
   alias OpgewektAgent.HA.Reading
 
   @every_10_s ~w(power power_l1 power_l2 power_l3)
-  @every_60_s ~w(soc energy_total energy_import_total energy_export_total energy_charge_total energy_discharge_total)
+  @every_60_s ~w(soc state_of_health energy_total energy_import_total energy_export_total energy_charge_total energy_discharge_total)
 
   @type source :: %{
           asset_id: String.t(),
