@@ -44,6 +44,28 @@ defmodule OpgewektAgent.Telemetry.SourcesTest do
     assert Sources.from_config(%{"payload" => %{"schema" => 1}}) == []
   end
 
+  test "a battery's state of health every minute, not in the live readings" do
+    config =
+      put_in(@config, ["payload", "assets"], [
+        %{
+          "id" => "bat",
+          "kind" => "battery",
+          "entities" => %{
+            "soc" => %{"entity_id" => "sensor.soc", "direction" => "read"},
+            "state_of_health" => %{"entity_id" => "sensor.capacity", "direction" => "read"}
+          }
+        }
+      ])
+
+    sources = Sources.from_config(config)
+
+    assert [%{metric: "soc", every_s: 60}, %{metric: "state_of_health", every_s: 60}] =
+             sources
+
+    states = %{"sensor.soc" => %{"state" => "63"}, "sensor.capacity" => %{"state" => "91.5"}}
+    assert [%{"metric" => "soc"}] = Sources.live(sources, &states[&1])
+  end
+
   test "slots are whole 10 seconds; counters only on the minute" do
     assert Sources.slot(~U[2026-11-27 14:00:09.600Z]) == Sources.slot(~U[2026-11-27 14:00:10Z])
     assert Sources.slot(~U[2026-11-27 13:59:59.900Z]) |> Sources.minute?()

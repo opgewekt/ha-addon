@@ -203,6 +203,7 @@ defmodule OpgewektAgent.Status.Page do
   defp unit("power" <> _), do: "W"
   defp unit("energy" <> _), do: "Wh"
   defp unit("soc"), do: "%"
+  defp unit("state_of_health"), do: "%"
   defp unit("current" <> _), do: "A"
   defp unit(_role), do: ""
 
