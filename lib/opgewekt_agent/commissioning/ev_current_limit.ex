@@ -185,6 +185,9 @@ defmodule OpgewektAgent.Commissioning.EvCurrentLimit do
   defp normalize(nil), do: nil
   defp normalize(status), do: status |> String.trim() |> String.downcase()
 
+  defp number(%{"entity_ids" => _} = mapping, opts),
+    do: OpgewektAgent.HA.Reading.combined(mapping, opts[:state_fun])
+
   defp number(%{"entity_id" => id}, opts) do
     with %{"state" => value} <- opts[:state_fun].(id),
          {number, _} <- Float.parse(value) do

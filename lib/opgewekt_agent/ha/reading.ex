@@ -35,6 +35,24 @@ defmodule OpgewektAgent.HA.Reading do
 
   def value(state, mapping) when is_number(state), do: {:ok, convert(state * 1.0, mapping)}
 
+  @doc "Read both operands before converting; a partial reading is never a measurement."
+  def combined(%{"entity_ids" => [a, b], "operation" => op} = mapping, state_fun)
+      when op in ["add", "subtract"] and a != b do
+    with {:ok, left} <- raw(state_fun.(a), mapping["unit"]),
+         {:ok, right} <- raw(state_fun.(b), mapping["unit"]) do
+      result = if op == "add", do: left + right, else: left - right
+      {:ok, convert(result, mapping)}
+    end
+  end
+
+  def combined(_, _), do: :missing
+
+  # HA may change display units after the inventory was used to set the scale.
+  defp raw(%{"state" => state, "attributes" => %{"unit_of_measurement" => unit}}, unit)
+       when is_binary(unit) and (is_binary(state) or is_number(state)), do: value(state)
+
+  defp raw(_, _), do: :missing
+
   defp convert(number, mapping) do
     scaled = number * scale(mapping)
     if mapping["invert"] == true, do: -scaled, else: scaled

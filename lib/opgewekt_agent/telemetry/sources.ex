@@ -46,7 +46,8 @@ defmodule OpgewektAgent.Telemetry.Sources do
 
   defp asset_sources(asset) do
     entities =
-      for {role, %{"direction" => "read", "entity_id" => _} = mapping} <- asset["entities"] || %{},
+      for {role, %{"direction" => "read"} = mapping} <- asset["entities"] || %{},
+          is_binary(primary_id(mapping)),
           into: %{},
           do: {role, mapping}
 
@@ -58,7 +59,7 @@ defmodule OpgewektAgent.Telemetry.Sources do
     parts =
       for {role, sign} <- [{"power_charge", 1}, {"power_discharge", -1}],
           mapping = entities[role],
-          do: {mapping["entity_id"], mapping, sign}
+          do: {primary_id(mapping), mapping, sign}
 
     if parts != [] and not Map.has_key?(entities, "power") do
       [{_entity_id, mapping, _sign} | _] = parts
@@ -68,13 +69,17 @@ defmodule OpgewektAgent.Telemetry.Sources do
     end
   end
 
+  # Use the first id for source diagnostics, never as a fallback value.
+  defp primary_id(%{"entity_ids" => [id, _]}), do: id
+  defp primary_id(mapping), do: mapping["entity_id"]
+
   defp source(asset, role, mapping, every_s, parts) do
     %{
       asset_id: asset["id"],
       asset: asset["name"] || asset["kind"] || asset["id"],
       kind: asset["kind"],
       metric: role,
-      entity_id: mapping["entity_id"],
+      entity_id: primary_id(mapping),
       mapping: mapping,
       every_s: every_s,
       parts: parts
@@ -96,6 +101,9 @@ defmodule OpgewektAgent.Telemetry.Sources do
   end
 
   def value(source, state_fun), do: entity_value(source.entity_id, source.mapping, state_fun)
+
+  defp entity_value(_id, %{"entity_ids" => _} = mapping, state_fun),
+    do: Reading.combined(mapping, state_fun)
 
   defp entity_value(entity_id, mapping, state_fun) do
     state = state_fun.(entity_id)

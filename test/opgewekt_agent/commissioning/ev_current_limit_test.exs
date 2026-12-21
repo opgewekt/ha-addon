@@ -86,6 +86,32 @@ defmodule OpgewektAgent.Commissioning.EvCurrentLimitTest do
     refute_received {:switch, _}
   end
 
+  test "uses the combined current when checking the test setpoint" do
+    mapping = %{
+      "direction" => "read",
+      "entity_ids" => ["sensor.a", "sensor.b"],
+      "operation" => "add",
+      "unit" => "mA",
+      "scale" => 0.001
+    }
+
+    run = put_in(@run, ["asset", "entities", "current"], mapping)
+    opts = car("charging", true)
+
+    state = fn
+      id when id in ["sensor.a", "sensor.b"] ->
+        %{"state" => "2500", "attributes" => %{"unit_of_measurement" => "mA"}}
+
+      id ->
+        opts[:state_fun].(id)
+    end
+
+    assert {"passed", %{"observed_a" => 5.0}} =
+             EvCurrentLimit.run(run, Keyword.put(opts, :state_fun, state))
+
+    assert_received {:set, 16}
+  end
+
   test "fails when the car doesn't follow, and still sets the original back" do
     assert {"failed", %{"reason" => "not_followed", "observed_a" => 16.0}} =
              EvCurrentLimit.run(@run, car("charging", false))

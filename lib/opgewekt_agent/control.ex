@@ -409,6 +409,13 @@ defmodule OpgewektAgent.Control do
 
   defp entity_state(_state, _mapping), do: nil
 
+  defp entity_number(state, %{"entity_ids" => _} = mapping) do
+    case OpgewektAgent.HA.Reading.combined(mapping, state.state_fun) do
+      {:ok, amps} -> amps
+      :missing -> nil
+    end
+  end
+
   defp entity_number(state, mapping) do
     with value when is_binary(value) <- entity_state(state, mapping),
          {number, _} <- Float.parse(value) do

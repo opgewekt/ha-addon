@@ -87,7 +87,7 @@ open http://localhost:8099        # the status page with the claim code
 | `OpgewektAgent.HA.SolarForecast`, `OpgewektAgent.SolarForecast` | Home Assistant's solar forecast (`energy/solar_forecast`), polled every 15 minutes, for the platform's planning |
 | `OpgewektAgent.HA.Updates` | Home Assistant's `update.*` entities (Core, OS, add-ons, firmware) for the platform's version history |
 | `OpgewektAgent.UpdateInstall` | Installs an update the platform asks for (`update.install`, with a backup when supported) |
-| `OpgewektAgent.HA.Reading` | Home Assistant states to platform units (scale, invert); missing is never 0 |
+| `OpgewektAgent.HA.Reading` | Single states or two same-unit sensors (`entity_ids`, `add` or `subtract`) to platform units; scale and invert after arithmetic, missing either input means no reading |
 | `OpgewektAgent.Status`, `.Status.Page` | The status page through Home Assistant ingress (port 8099) |
 
 ## Releasing
