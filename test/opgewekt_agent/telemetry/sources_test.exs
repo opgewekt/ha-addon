@@ -67,6 +67,33 @@ defmodule OpgewektAgent.Telemetry.SourcesTest do
     end
   end
 
+  test "live and sampled charger power follow the local plug, not the car at another site" do
+    power = %{"direction" => "read", "entity_id" => "sensor.car", "scale" => 1000}
+    plug = %{"direction" => "read", "entity_id" => "binary_sensor.plug"}
+    entities = %{"power" => power, "power_l1" => power}
+    charger = %{"id" => "ev", "kind" => "ev_charger", "entities" => entities}
+    sources = fn asset -> Sources.from_config(%{"payload" => %{"assets" => [asset]}}) end
+    mapped = sources.(put_in(charger, ["entities", "connected"], plug))
+    car = %{"sensor.car" => %{"state" => "7.4"}}
+
+    for {status, expected} <- [
+          {"off", [0.0, 0.0]},
+          {"disconnected", [0.0, 0.0]},
+          {"on", [7400.0, 7400.0]},
+          {"unknown", []},
+          {"unavailable", []},
+          {nil, []}
+        ] do
+      states = Map.put(car, "binary_sensor.plug", status && %{"state" => status})
+      {samples, _} = Sources.read(mapped, 0, &states[&1])
+      assert Enum.map(samples, & &1["value"]) == expected
+      assert Enum.map(Sources.live(mapped, &states[&1]), & &1["value"]) == expected
+    end
+
+    assert [%{"value" => 7400.0}, %{"value" => 7400.0}] =
+             Sources.live(sources.(charger), &car[&1])
+  end
+
   test "samples the numeric read roles of the active devices" do
     assert [
              %{asset_id: "p1", asset: "P1", metric: "energy_import_total", every_s: 60},

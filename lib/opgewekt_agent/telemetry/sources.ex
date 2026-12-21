@@ -29,6 +29,7 @@ defmodule OpgewektAgent.Telemetry.Sources do
           metric: String.t(),
           entity_id: String.t(),
           mapping: map(),
+          connected: map() | nil,
           every_s: 10 | 60,
           parts: [{String.t(), map(), 1 | -1}] | nil
         }
@@ -81,6 +82,10 @@ defmodule OpgewektAgent.Telemetry.Sources do
       metric: role,
       entity_id: primary_id(mapping),
       mapping: mapping,
+      connected:
+        if(asset["kind"] == "ev_charger" and role in @every_10_s,
+          do: get_in(asset, ["entities", "connected"])
+        ),
       every_s: every_s,
       parts: parts
     }
@@ -91,7 +96,19 @@ defmodule OpgewektAgent.Telemetry.Sources do
   combined source is missing when any of its parts is.
   """
   @spec value(source(), (String.t() -> map() | nil)) :: {:ok, float()} | :missing
-  def value(%{parts: [_ | _] = parts}, state_fun) do
+  # The car's own power sensor follows it to other chargers. Sample zero
+  # while unplugged so a partial quarter isn't averaged over charging time alone.
+  def value(%{connected: %{"entity_id" => id}} = source, state_fun) do
+    case Reading.plugged_in?(state_fun.(id)["state"]) do
+      true -> measured_value(source, state_fun)
+      false -> {:ok, 0.0}
+      :missing -> :missing
+    end
+  end
+
+  def value(source, state_fun), do: measured_value(source, state_fun)
+
+  defp measured_value(%{parts: [_ | _] = parts}, state_fun) do
     Enum.reduce_while(parts, {:ok, 0.0}, fn {entity_id, mapping, sign}, {:ok, sum} ->
       case entity_value(entity_id, mapping, state_fun) do
         {:ok, value} -> {:cont, {:ok, sum + sign * value}}
@@ -100,7 +117,8 @@ defmodule OpgewektAgent.Telemetry.Sources do
     end)
   end
 
-  def value(source, state_fun), do: entity_value(source.entity_id, source.mapping, state_fun)
+  defp measured_value(source, state_fun),
+    do: entity_value(source.entity_id, source.mapping, state_fun)
 
   defp entity_value(_id, %{"entity_ids" => _} = mapping, state_fun),
     do: Reading.combined(mapping, state_fun)

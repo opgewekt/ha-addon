@@ -388,16 +388,12 @@ defmodule OpgewektAgent.Control do
   # plug binary sensor, or a charger status sensor); nil when it isn't
   # mapped. A mapped entity that is unavailable counts as not connected: the
   # box leaves a car alone it can't place
-  @not_connected ~w(off false disconnected not_connected unplugged unavailable unknown)
 
   @doc false
   def connected(_state, nil), do: nil
 
   def connected(state, %{} = mapping) do
-    case entity_state(state, mapping) do
-      value when is_binary(value) -> String.downcase(value) not in @not_connected
-      _ -> false
-    end
+    OpgewektAgent.HA.Reading.plugged_in?(entity_state(state, mapping)) == true
   end
 
   defp entity_state(state, %{"entity_id" => entity_id}) do

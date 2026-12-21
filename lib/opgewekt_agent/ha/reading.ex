@@ -11,6 +11,17 @@ defmodule OpgewektAgent.HA.Reading do
 
   @missing ["unavailable", "unknown", "", "none", "None"]
 
+  @doc "Local charger connection from a plug binary sensor or charger status sensor."
+  def plugged_in?(state) when is_binary(state) do
+    case String.downcase(String.trim(state)) do
+      value when value in @missing -> :missing
+      value when value in ~w(off false disconnected not_connected unplugged) -> false
+      _ -> true
+    end
+  end
+
+  def plugged_in?(_state), do: :missing
+
   @doc """
   The converted value of `state` (Home Assistant's state string) for a
   mapping (`%{"scale" => ..., "invert" => ...}`), or `:missing`.
