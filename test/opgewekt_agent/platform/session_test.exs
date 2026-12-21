@@ -226,6 +226,28 @@ defmodule OpgewektAgent.Platform.SessionTest do
     assert pushes(actions) == []
   end
 
+  test "ignores Marketplace acceptance addressed to another site or an unclaimed box", %{
+    session: session
+  } do
+    request = %{"site_id" => "another", "request_id" => "r", "action" => "accept"}
+
+    for site <- [nil, "linked"] do
+      {_, actions} = Session.handle(%{session | site_id: site}, "marketplace_warning", request)
+      refute Enum.any?(actions, &match?({:marketplace, _, _}, &1))
+    end
+  end
+
+  test "Marketplace acceptance requires a successful status readback" do
+    assert "unavailable" ==
+             OpgewektAgent.Marketplace.run("accept", fn
+               %{"type" => "marketplace/warning/accept"} -> {:ok, nil}
+               %{"type" => "marketplace/info"} -> {:ok, %{"warning_accepted" => false}}
+             end)
+
+    assert "unavailable" ==
+             OpgewektAgent.Marketplace.run("accept", fn _ -> {:error, :unauthorized} end)
+  end
+
   test "installs one update per entity at a time and reports how it went", %{session: session} do
     install = %{"install_id" => "i1", "entity_id" => "update.core", "version" => "2026.12.0"}
     {session, actions} = Session.handle(session, "update_install", install)
