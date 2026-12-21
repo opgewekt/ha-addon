@@ -33,6 +33,40 @@ defmodule OpgewektAgent.Telemetry.SourcesTest do
     }
   }
 
+  test "combined readings scale after arithmetic and never substitute zero" do
+    pair = %{
+      "direction" => "read",
+      "entity_ids" => ["sensor.a", "sensor.b"],
+      "scale" => 1000,
+      "unit" => "kW"
+    }
+
+    entities = %{
+      "power" => Map.put(pair, "operation", "subtract"),
+      "energy_import_total" => Map.merge(pair, %{"operation" => "add", "invert" => true})
+    }
+
+    asset = %{"id" => "p1", "kind" => "grid_meter", "entities" => entities}
+    sources = Sources.from_config(%{"payload" => %{"assets" => [asset]}})
+
+    state = fn number, unit ->
+      %{"state" => number, "attributes" => %{"unit_of_measurement" => unit}}
+    end
+
+    states = %{"sensor.a" => state.("0.5", "kW"), "sensor.b" => state.("2", "kW")}
+    assert [%{"value" => -1500.0}] = Sources.live(sources, &states[&1])
+
+    assert {[%{"value" => -2500.0}, %{"value" => -1500.0}], _} =
+             Sources.read(sources, 0, &states[&1])
+
+    for id <- Map.keys(states),
+        missing <- [nil, state.("unavailable", "kW"), state.("100", "W"), state.("bad", "kW")] do
+      partial = Map.put(states, id, missing)
+      assert {[], _} = Sources.read(sources, 0, &partial[&1])
+      assert [] = Sources.live(sources, &partial[&1])
+    end
+  end
+
   test "samples the numeric read roles of the active devices" do
     assert [
              %{asset_id: "p1", asset: "P1", metric: "energy_import_total", every_s: 60},
