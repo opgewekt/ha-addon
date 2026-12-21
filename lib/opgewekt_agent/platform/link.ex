@@ -83,6 +83,7 @@ defmodule OpgewektAgent.Platform.Link do
         # Makes and uploads a backup (OpgewektAgent.Backup.run/2); {monitor, id} while it runs
         backup_fun: Keyword.get(opts, :backup_fun, &OpgewektAgent.Backup.run/2),
         backup_task: nil,
+        marketplace_command: Keyword.get(opts, :marketplace_command, &OpgewektAgent.HA.command/1),
         install_fun: Keyword.get(opts, :install_fun, &OpgewektAgent.UpdateInstall.run/1),
         # Live readings while someone watches: until (monotonic ms), every (ms)
         live_until: nil,
@@ -685,6 +686,19 @@ defmodule OpgewektAgent.Platform.Link do
   end
 
   # Home Assistant's call can take minutes, or never answer (Core restarts)
+  defp perform_one({:marketplace, id, action}, socket) do
+    link = self()
+    command = socket.assigns.marketplace_command
+
+    Task.Supervisor.start_child(socket.assigns.task_supervisor, fn ->
+      status = OpgewektAgent.Marketplace.run(action, command)
+      payload = %{"request_id" => id, "status" => status}
+      send(link, {:perform, {:push, "marketplace_warning_result", payload}})
+    end)
+
+    socket
+  end
+
   defp perform_one({:run_install, install}, socket) do
     link = self()
     install_fun = socket.assigns.install_fun

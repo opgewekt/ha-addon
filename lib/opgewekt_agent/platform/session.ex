@@ -72,6 +72,7 @@ defmodule OpgewektAgent.Platform.Session do
           | {:run_mode_test, map()}
           | {:cancel_test, String.t()}
           | {:run_backup, map()}
+          | {:marketplace, String.t(), String.t()}
           | {:run_install, map()}
           | :reregister
 
@@ -313,6 +314,15 @@ defmodule OpgewektAgent.Platform.Session do
          {:run_install, install}
        ]}
     end
+  end
+
+  def handle(%{site_id: site} = session, "marketplace_warning", %{
+        "site_id" => site,
+        "request_id" => id,
+        "action" => action
+      })
+      when is_binary(site) and is_binary(id) and action in ["check", "accept"] do
+    {session, [{:marketplace, id, action}]}
   end
 
   def handle(session, "inventory_request", _payload),

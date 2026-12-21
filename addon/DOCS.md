@@ -44,13 +44,16 @@ a wrong secret).
   car is plugged in and charging, and how much it took in its charging
   window. These aren't stored.
 - What Home Assistant can update: Home Assistant itself, the operating
-  system, the Supervisor, the add-ons, HACS repositories and device
+  system, the Supervisor, the add-ons, Marketplace and HACS repositories and device
   firmware, with the version installed and the newest one. Opgewekt keeps a
   history of the installed versions, to trace when a problem began. When
   an Opgewekt administrator asks for it in the portal, the add-on has Home
   Assistant install one of these updates (with Home Assistant's backup
   first, where it offers one), as if you pressed Install yourself. It never
-  installs anything on its own.
+  installs anything on its own. On an installation's Software page an
+  Opgewekt administrator can review and accept the Marketplace warning for
+  the add-on's Home Assistant connection. Checking never accepts the warning
+  and accepting it does not install anything.
 - Home Assistant's solar forecast (what the Energy dashboard shows), when
   it changes, at most every 15 minutes.
 - Events for the installation's activity log: the add-on starting, Home

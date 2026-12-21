@@ -184,6 +184,51 @@ defmodule OpgewektAgent.Platform.LinkTest do
     })
   end
 
+  test "checks separately and verifies explicit Marketplace consent for the linked site", c do
+    parent = self()
+
+    command = fn %{"type" => type} ->
+      send(parent, {:command, type})
+
+      case type do
+        "marketplace/info" ->
+          {:ok, %{"warning_accepted" => Process.get(:accepted, false)}}
+
+        "marketplace/warning/accept" ->
+          Process.put(:accepted, true)
+          {:ok, nil}
+      end
+    end
+
+    client = c.start_link.(marketplace_command: command)
+    accept_connect(client)
+    assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+    request = %{"site_id" => "site-1", "request_id" => "a", "action" => "check"}
+    push(client, "box:box-1", "marketplace_warning", request)
+    assert_receive {:command, "marketplace/info"}
+
+    assert_push("box:box-1", "marketplace_warning_result", %{
+      "request_id" => "a",
+      "status" => "required"
+    })
+
+    refute_received {:command, _}
+
+    push(client, "box:box-1", "marketplace_warning", %{
+      request
+      | "action" => "accept",
+        "request_id" => "b"
+    })
+
+    assert_receive {:command, "marketplace/warning/accept"}
+    assert_receive {:command, "marketplace/info"}
+
+    assert_push("box:box-1", "marketplace_warning_result", %{
+      "request_id" => "b",
+      "status" => "accepted"
+    })
+  end
+
   test "installs an update when asked and reports how it went", c do
     test_pid = self()
 
