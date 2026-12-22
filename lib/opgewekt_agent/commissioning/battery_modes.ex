@@ -8,8 +8,8 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
   Per step the mode's script runs, again every 30 s while the step lasts
   (the keep-alive the control loop will use too). The battery's power is
   read every 2 s. Judge readings from 20 s onward, or from 40 s on Sunny
-  Boy to allow for standby wake-up. Power is positive while charging (the
-  platform's convention); within ±100 W the battery counts as idle:
+  Boy except charge (90 s into a 120 s step for a cold start). Power is
+  positive while charging. For adapters other than SBSE:
 
   | Mode | Passes when every judged reading is |
   |------|-------------------------------------|
@@ -27,6 +27,8 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
   The Sunny Boy adapter requires all five scripts, valid SOC and room for
   both directions. It fails instead of passing with a skipped direction.
   Its `:activate_with` callback passes a signed pulse of at most 500 W.
+  `SunnyBoyTestRun` supervises the pulses, requires both holds within
+  ±100 W and verifies zero power in normal.
 
   The result is a flat map (the platform stores no nesting):
   `"<mode>" => "ok" | "failed" | "skipped"` and `"<mode>_min_w"`,
@@ -43,6 +45,7 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
     * `:step_ms`, `:settle_ms`, `:sample_ms`, `:keepalive_ms` - timings
   """
 
+  alias OpgewektAgent.Commissioning.SunnyBoyTestRun
   alias OpgewektAgent.Control.SunnyBoy
 
   @modes ~w(hold_discharge charge hold_charge discharge)
@@ -60,10 +63,15 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
   def prepare(run) do
     entities = get_in(run, ["asset", "entities"]) || %{}
 
-    if SunnyBoy.enabled?(run["asset"]) and not SunnyBoy.configured?(run["asset"]) do
-      {:error, "invalid_sbse_mapping"}
-    else
-      prepare_entities(entities)
+    cond do
+      not SunnyBoy.enabled?(run["asset"]) ->
+        prepare_entities(entities)
+
+      not SunnyBoy.configured?(run["asset"]) ->
+        {:error, "invalid_sbse_mapping"}
+
+      true ->
+        with {:ok, _grid} <- SunnyBoyTestRun.grid_source(run), do: prepare_entities(entities)
     end
   end
 
@@ -83,15 +91,18 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
   @doc "Runs the test; returns the `result` map and the status."
   @spec run(map(), keyword()) :: {String.t(), map()}
   def run(run, opts) do
-    opts = Keyword.merge(defaults(run["asset"]), opts)
-
     case prepare(run) do
       {:ok, normal, modes} ->
-        try do
-          steps(normal, modes, test_options(run["asset"], opts))
-        after
-          # Whatever happened, give the battery back to the inverter
-          opts[:activate].(normal)
+        if SunnyBoy.enabled?(run["asset"]) do
+          SunnyBoyTestRun.run(run, normal, modes, opts)
+        else
+          opts = Keyword.merge(defaults(), opts)
+
+          try do
+            steps(normal, modes, opts)
+          after
+            opts[:activate].(normal)
+          end
         end
 
       {:error, reason} ->
@@ -99,45 +110,10 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
     end
   end
 
-  # No script defaults to moving energy. Only a supervised commissioning
-  # run asks for a small test pulse, checking SOC before every activation.
-  defp test_options(asset, opts) do
-    if SunnyBoy.enabled?(asset) do
-      specs = asset["specs"]
-      floor = max(opts[:min_soc] || 0, SunnyBoy.floor_pct(specs))
-
-      pulse = fn
-        "script.opgewekt_sbse_charge" -> -trunc(min(500, specs["max_charge_w"]))
-        "script.opgewekt_sbse_discharge" -> trunc(min(500, specs["max_discharge_w"]))
-        _ -> 0
-      end
-
-      activate = fn entity ->
-        watts = pulse.(entity)
-
-        case opts[:soc].() do
-          {:ok, soc} when is_number(soc) and soc >= 0 and soc <= 100 ->
-            if (watts > 0 and soc <= floor) or (watts < 0 and soc >= 98) do
-              {:error, :soc_limit}
-            else
-              opts[:activate_with].(entity, %{"setpoint_w" => watts})
-            end
-
-          _ ->
-            {:error, :missing_soc}
-        end
-      end
-
-      Keyword.put(opts, :activate, activate)
-    else
-      opts
-    end
-  end
-
-  defp defaults(asset) do
+  defp defaults() do
     [
       step_ms: 60_000,
-      settle_ms: if(SunnyBoy.enabled?(asset), do: 40_000, else: 20_000),
+      settle_ms: 20_000,
       sample_ms: 2_000,
       keepalive_ms: 30_000,
       log: fn _ -> :ok end

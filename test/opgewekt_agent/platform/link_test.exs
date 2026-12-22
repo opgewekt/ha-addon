@@ -461,7 +461,7 @@ defmodule OpgewektAgent.Platform.LinkTest do
 
       assert_received {:activated, "script.opgewekt_battery_charge"}
       _ = :sys.get_state(client)
-      assert Store.get(store, :restore) == nil
+      assert Store.get(store, :test_restore) == nil
     end
 
     test "a cancelled test puts the battery back in normal", %{
@@ -486,12 +486,184 @@ defmodule OpgewektAgent.Platform.LinkTest do
       push(client, "box:box-1", "commissioning_run", run)
       assert_push("box:box-1", "commissioning_started", _)
       assert_receive {:activated, "script.opgewekt_battery_normal"}
-      assert %{"entity_id" => "script.opgewekt_battery_normal"} = Store.get(store, :restore)
+      assert %{"entity_id" => "script.opgewekt_battery_normal"} = Store.get(store, :test_restore)
+
+      # A distinct ID (even for another kind of actuator) cannot occupy
+      # the one recovery slot. A reconnect must not interrupt the writer.
+      send(client, {:home_assistant, :ha_ready})
+
+      for type <- ["battery_modes", "ev_current_limit"] do
+        push(client, "box:box-1", "commissioning_run", %{
+          run
+          | "test_id" => type,
+            "test_type" => type
+        })
+
+        assert_push("box:box-1", "commissioning_started", %{"test_id" => ^type})
+
+        assert_push("box:box-1", "commissioning_result", %{
+          "test_id" => ^type,
+          "status" => "failed",
+          "result" => %{"reason" => "commissioning_busy"}
+        })
+      end
+
+      assert %{"test_id" => "t1"} = Store.get(store, :test_restore)
+      refute_received {:activated, _}
 
       push(client, "box:box-1", "commissioning_cancelled", %{"test_id" => "t1"})
       _ = :sys.get_state(client)
       assert_receive {:activated, "script.opgewekt_battery_normal"}
-      assert Store.get(store, :restore) == nil
+      assert Store.get(store, :test_restore) == nil
+    end
+
+    test "unconfirmed SBSE stop blocks control and new writes until both reports advance twice",
+         %{start: start, store: store, run: run} do
+      client_pid = self()
+
+      control =
+        start_supervised!(
+          {OpgewektAgent.Control, name: nil, store: store, status: nil, auto: false}
+        )
+
+      reports = start_supervised!({Agent, fn -> ~U[2025-01-01 00:00:00Z] end}, id: :reports)
+      frozen = ~U[2026-01-01 00:00:00Z]
+      clock = fn -> DateTime.add(frozen, Process.get(:elapsed, 0), :millisecond) end
+
+      client =
+        start.(
+          control_server: control,
+          activate: fn id ->
+            send(client_pid, {:stop, id})
+            :ok
+          end,
+          battery_reports: fn _ ->
+            ts = DateTime.to_iso8601(Agent.get(reports, & &1))
+
+            Map.new(
+              ~w(sensor.charge sensor.discharge),
+              &{&1, %{"state" => "0", "last_reported" => ts}}
+            )
+          end,
+          mode_test: [
+            battery_reports: fn _ ->
+              ts = DateTime.to_iso8601(frozen)
+
+              Map.new(
+                ~w(sensor.charge sensor.discharge),
+                &{&1, %{"state" => "0", "last_reported" => ts, "last_updated" => ts}}
+              )
+            end,
+            state_fun: fn id ->
+              value = Map.get(%{"sensor.p1" => "1000", "sensor.soc" => "50"}, id, "0")
+              at = if id in ~w(sensor.charge sensor.discharge), do: frozen, else: clock.()
+              %{"state" => value, "last_updated" => DateTime.to_iso8601(at)}
+            end,
+            activate_with: fn _, %{"setpoint_w" => 0} -> :ok end,
+            clock: fn -> Process.get(:elapsed, 0) end,
+            utc_now: clock,
+            sleep: fn ms -> Process.put(:elapsed, Process.get(:elapsed, 0) + ms) end
+          ]
+        )
+
+      accept_connect(client)
+      assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+
+      modes =
+        for m <- ~w(normal hold_discharge charge hold_charge discharge), into: %{} do
+          {"mode_" <> m, %{"entity_id" => "script.opgewekt_sbse_" <> m}}
+        end
+
+      asset =
+        Map.merge(run["asset"], %{
+          "id" => "bat",
+          "adapter" => "sma_sbse",
+          "specs" => %{"max_charge_w" => 500, "max_discharge_w" => 500},
+          "entities" => Map.merge(run["asset"]["entities"], modes)
+        })
+
+      safety = %{
+        "max_grid_import_w" => 4000,
+        "min_soc_pct" => 10,
+        "grid_power" => %{"direction" => "read", "entity_id" => "sensor.p1"}
+      }
+
+      push(
+        client,
+        "box:box-1",
+        "commissioning_run",
+        Map.merge(run, %{"asset" => asset, "sbse_safety" => safety})
+      )
+
+      assert_push("box:box-1", "commissioning_started", _)
+
+      assert_push("box:box-1", "commissioning_result", %{
+        "status" => "failed",
+        "result" => %{"reason" => "idle_unconfirmed"}
+      })
+
+      assert_receive {:stop, "script.opgewekt_sbse_normal"}
+      assert "bat" in :sys.get_state(control).paused
+      push(client, "box:box-1", "commissioning_run", %{run | "test_id" => "blocked"})
+      assert_push("box:box-1", "commissioning_started", %{"test_id" => "blocked"})
+
+      assert_push("box:box-1", "commissioning_result", %{
+        "test_id" => "blocked",
+        "result" => %{"reason" => "commissioning_busy"}
+      })
+
+      poll = fn ->
+        {token, _} = :sys.get_state(client).assigns.idle_check
+        send(client, {:verify_idle, token})
+        _ = :sys.get_state(client)
+      end
+
+      Agent.update(reports, fn _ -> DateTime.utc_now() end)
+      poll.()
+      poll.()
+      assert %{"asset_id" => "bat"} = Store.get(store, :test_restore)
+      assert "bat" in :sys.get_state(control).paused
+      Agent.update(reports, fn _ -> DateTime.utc_now() end)
+      poll.()
+      assert Store.get(store, :test_restore) == nil
+      refute "bat" in :sys.get_state(control).paused
+    end
+
+    test "a restarted link restores SBSE to zero without replaying the interrupted test",
+         %{start: start, store: store, run: run} do
+      test_pid = self()
+
+      restore = %{
+        "test_type" => "battery_modes",
+        "test_id" => "t1",
+        "asset_id" => "bat",
+        "entity_id" => "script.opgewekt_sbse_normal",
+        "sbse" => Map.take(run["asset"]["entities"], ~w(power_charge power_discharge))
+      }
+
+      :ok = Store.put(store, :test_restore, restore)
+
+      client =
+        start.(
+          activate: fn id ->
+            send(test_pid, {:restore, id})
+            :ok
+          end
+        )
+
+      assert_receive {:restore, "script.opgewekt_sbse_normal"}
+      accept_connect(client)
+      assert_join("box:box-1", _, {:ok, %{"site_id" => "site-1"}})
+      push(client, "box:box-1", "commissioning_run", run)
+
+      assert_push("box:box-1", "commissioning_result", %{
+        "test_id" => "t1",
+        "status" => "failed",
+        "result" => %{"reason" => "interrupted"}
+      })
+
+      assert Store.get(store, :test_restore) == restore
+      refute_received {:activated, _}
     end
 
     test "after a restart mid-test, the battery goes back to normal", %{

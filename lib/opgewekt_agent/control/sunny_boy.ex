@@ -10,6 +10,11 @@ defmodule OpgewektAgent.Control.SunnyBoy do
   @deadband_w 50
   @import_margin_w 75
   @settle_ms 6_000
+  @tracking_ms 15_000
+  @wake_ms 120_000
+  @ramp_ms 60_000
+  @progress_w 50
+  @cooldown_ms 120_000
 
   def enabled?(%{"adapter" => "sma_sbse"}), do: true
   def enabled?(_), do: false
@@ -31,6 +36,130 @@ defmodule OpgewektAgent.Control.SunnyBoy do
   end
 
   def floor_pct(specs), do: max(10, specs["min_soc_pct_hw"] || 0)
+
+  # The wake clock belongs to an idle-to-active transition, not to the
+  # latest write. Keepalives and smaller targets must not buy more time.
+  def cycle(asset, input, readings, feedback, startup) do
+    %{now: now, previous: previous} = feedback
+    phase = advance(startup, feedback, readings)
+    decision = decide(asset, input, readings, Map.put(feedback, :phase, phase))
+
+    cond do
+      decision.mode in ["charge", "discharge"] ->
+        {decision, nil}
+
+      match?({:cooldown, _}, phase) ->
+        reason = if decision.edge_mode == :safe_stop, do: decision.reason, else: "wake_cooldown"
+        {%{decision | setpoint_w: 0, reason: reason}, phase}
+
+      decision.setpoint_w == 0 ->
+        {decision, nil}
+
+      readings.battery_w == 0 and previous in [nil, 0] ->
+        {decision, {:waiting, now}}
+
+      true ->
+        {decision, phase}
+    end
+  end
+
+  defp advance(
+         {:waiting, since},
+         %{now: now, previous: previous},
+         %{battery_w: battery} = readings
+       ) do
+    elapsed = DateTime.diff(now, since, :millisecond)
+
+    cond do
+      not is_number(battery) or previous in [nil, 0] ->
+        nil
+
+      elapsed < 0 or elapsed > @wake_ms ->
+        {:cooldown, now}
+
+      battery != 0 and (previous * battery > 0 or not newer?(readings.battery_at, since)) ->
+        {:cooldown, now}
+
+      battery != 0 and elapsed < @settle_ms ->
+        # A response during normal settling is not a cold start.
+        track(previous, battery, since, now)
+
+      battery != 0 ->
+        if off_target?(previous, battery) do
+          {:ramping,
+           %{started: now, progress: now, reference_w: battery, sample: readings.battery_at}}
+        end
+
+      elapsed == @wake_ms ->
+        {:cooldown, now}
+
+      true ->
+        {:waiting, since}
+    end
+  end
+
+  defp advance({:ramping, ramp}, %{previous: previous, now: now}, %{
+         battery_w: battery,
+         battery_at: at
+       })
+       when is_number(battery) do
+    elapsed = DateTime.diff(now, ramp.started, :millisecond)
+    stalled = DateTime.diff(now, ramp.progress, :millisecond)
+    fresh? = newer?(at, ramp.sample)
+    next = if fresh?, do: %{ramp | sample: at}, else: ramp
+
+    cond do
+      previous * battery > 0 or elapsed < 0 or stalled < 0 or
+        elapsed > @ramp_ms or stalled > @tracking_ms ->
+        {:cooldown, now}
+
+      fresh? and battery != 0 and not off_target?(previous, battery) ->
+        nil
+
+      elapsed >= @ramp_ms ->
+        {:cooldown, now}
+
+      fresh? and progressing?(previous, ramp.reference_w, battery) ->
+        {:ramping, %{next | progress: now, reference_w: battery}}
+
+      stalled >= @tracking_ms ->
+        {:cooldown, now}
+
+      true ->
+        {:ramping, next}
+    end
+  end
+
+  defp advance({:tracking, since}, %{previous: previous, now: now}, %{battery_w: battery})
+       when is_number(battery),
+       do: track(previous, battery, since, now)
+
+  defp advance({:cooldown, since}, %{now: now, previous: previous}, _) do
+    if previous not in [nil, 0] or DateTime.diff(now, since, :millisecond) < @cooldown_ms,
+      do: {:cooldown, since}
+  end
+
+  defp advance(_, _, _), do: nil
+
+  defp track(previous, battery, since, now) do
+    cond do
+      previous * battery > 0 -> {:cooldown, now}
+      battery != 0 and not off_target?(previous, battery) -> nil
+      DateTime.diff(now, since, :millisecond) >= @tracking_ms -> :untracked
+      true -> {:tracking, since}
+    end
+  end
+
+  # Compare both measurements against the same target. Reducing the
+  # setpoint cannot manufacture progress, nor can oscillating around a
+  # previously reached power level.
+  defp progressing?(target, reference, battery) do
+    abs(battery) > abs(reference) and
+      abs(target + reference) - abs(target + battery) >= @progress_w
+  end
+
+  defp off_target?(previous, battery),
+    do: abs(previous + battery) > max(150, abs(previous) * 0.2)
 
   def decide(asset, input, readings, feedback) do
     %{soc: soc, grid_w: grid, battery_w: battery} = readings
@@ -104,10 +233,18 @@ defmodule OpgewektAgent.Control.SunnyBoy do
       feedback.mode in ["charge", "discharge"] and previous != 0 ->
         0
 
+      feedback[:phase] == :untracked ->
+        0
+
       # A new P1 export takes priority over settling. Never subtract the
       # same export twice, or reverse straight into forced charging.
       previous > 0 and grid < 0 and newer?(grid_at, written) ->
         max(0, min(target, previous + grid - @import_margin_w))
+
+      # Until the first response tracks, allow reductions even during
+      # settling but never reverse or chase an increasing target.
+      match?({phase, _} when phase in [:waiting, :ramping, :tracking], feedback[:phase]) ->
+        if previous > 0, do: max(0, min(previous, target)), else: min(0, max(previous, target))
 
       # A delayed meter or SMA sample can otherwise echo our own step
       # back as new load. On a missed response don't keep driving blind.
@@ -117,8 +254,8 @@ defmodule OpgewektAgent.Control.SunnyBoy do
       not newer?(grid_at, written) or
           (previous != 0 and
              (not newer?(battery_at, written) or
-                abs(previous + battery) > max(150, abs(previous) * 0.2))) ->
-        if DateTime.diff(now, written) < 15, do: previous, else: 0
+                off_target?(previous, battery))) ->
+        if DateTime.diff(now, written, :millisecond) < @tracking_ms, do: previous, else: 0
 
       previous * target < 0 or (previous == 0 and battery != 0) ->
         0
