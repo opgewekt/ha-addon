@@ -10,7 +10,8 @@ defmodule OpgewektAgent.Control do
     `battery_modes` test passed and a `mode_normal` mapped (brief 13.4).
   * A changed mode is written at once; a mode other than `normal` again
     every 30 s (keep-alive).
-  * `normal` is written only to undo a mode the box set itself: without a
+  * For the `sma_sbse` adapter even `normal` is a local P1-based power
+    setpoint, regulated every 2 s between the regular cycles. For other adapters `normal` is written only to undo a mode the box set itself: without a
     plan the box doesn't override what the inverter or a person does.
   * `dry_run` decides and logs, but writes nothing; `off` only watches.
   * Before a mode other than `normal`, `normal` is remembered in the store
@@ -28,10 +29,11 @@ defmodule OpgewektAgent.Control do
   require Logger
 
   alias OpgewektAgent.{Events, Status, Store}
-  alias OpgewektAgent.Control.{Budget, Decision, Ev, Stability}
+  alias OpgewektAgent.Control.{Budget, Decision, Ev, Stability, SunnyBoy}
   alias OpgewektAgent.Telemetry.Sources
 
   @tick_ms 10_000
+  @sbse_tick_ms 2_000
   @keepalive_s 30
   @missing_after_s 60
   @default_charge_w 2_500
@@ -110,6 +112,7 @@ defmodule OpgewektAgent.Control do
       written_grid_w: nil,
       written_power_w: nil,
       written_export_w: nil,
+      written_setpoint_w: nil,
       decision: nil,
       edge_mode: nil,
       grid_seen_at: now,
@@ -129,8 +132,27 @@ defmodule OpgewektAgent.Control do
 
   @impl true
   def handle_info(:tick, state) do
+    deadline = System.monotonic_time(:millisecond) + @tick_ms
     Process.send_after(self(), :tick, @tick_ms)
-    {:noreply, cycle(state)}
+    state = cycle(state)
+    if match?(%{setpoint_w: _}, state.decision), do: schedule_sbse(deadline)
+    {:noreply, state}
+  end
+
+  # Extra battery-only cycles. Never accelerate the EV or another adapter,
+  # and never queue a backlog if Home Assistant takes a long time to reply.
+  def handle_info({:sbse_tick, deadline}, state) do
+    config = Store.get(state.store, :config)
+
+    with true <- System.monotonic_time(:millisecond) < deadline,
+         %{asset: asset} = battery <- battery(config),
+         true <- SunnyBoy.enabled?(asset) do
+      state = battery_cycle(state, config, state.now_fun.(), battery)
+      schedule_sbse(deadline)
+      {:noreply, state}
+    else
+      _ -> {:noreply, state}
+    end
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -148,6 +170,7 @@ defmodule OpgewektAgent.Control do
       state
       | paused: MapSet.delete(state.paused, asset_id),
         applied: if(state.applied, do: "normal"),
+        written_setpoint_w: nil,
         stability: %Stability{},
         ev: %{state.ev | last_write_at: state.now_fun.()}
     }
@@ -177,17 +200,22 @@ defmodule OpgewektAgent.Control do
     {:reply, edge, state}
   end
 
+  defp schedule_sbse(deadline) do
+    if System.monotonic_time(:millisecond) + @sbse_tick_ms < deadline,
+      do: Process.send_after(self(), {:sbse_tick, deadline}, @sbse_tick_ms)
+  end
+
   ## The cycle
 
   defp cycle(state) do
     now = state.now_fun.()
     config = Store.get(state.store, :config)
-    state = battery_cycle(state, config, now)
+    state = battery_cycle(state, config, now, battery(config))
     ev_cycle(state, config, now)
   end
 
-  defp battery_cycle(state, config, now) do
-    case battery(config) do
+  defp battery_cycle(state, config, now, candidate) do
+    case candidate do
       nil ->
         # No battery that passed its mode test; the quarter hour's budget
         # is still tracked for the car
@@ -203,7 +231,7 @@ defmodule OpgewektAgent.Control do
         }
 
       battery ->
-        readings = read(config, battery, state)
+        readings = read(config, battery, state, now)
         state = seen(state, readings, now)
         state = %{state | budget: Budget.add(state.budget, readings.grid_w, now)}
         state = learn_charge_w(state, readings)
@@ -227,18 +255,21 @@ defmodule OpgewektAgent.Control do
         }
 
         {decision, stability} =
-          Stability.stabilize(
-            state.stability,
-            Decision.decide(input),
-            state.budget.quarter_start,
-            now
-          )
+          if SunnyBoy.enabled?(battery.asset) do
+            # A cached selling/charging slot must not survive loss of the link.
+            input = if connected?(state.status), do: input, else: %{input | slot: nil}
 
-        decision =
-          decision
-          |> Map.put(:grid_w, grid_target_w(decision, battery, input))
-          |> Map.put(:power_w, Decision.discharge_power_w(decision, input))
-          |> then(&Map.put(&1, :export_w, export_target_w(&1, battery, input)))
+            feedback = %{
+              previous: state.written_setpoint_w,
+              mode: state.applied,
+              written_at: state.written_at,
+              now: now
+            }
+
+            {SunnyBoy.decide(battery.asset, input, readings, feedback), stability}
+          else
+            planned_mode(state, battery, input, now)
+          end
 
         paused? = battery.asset["id"] in state.paused
 
@@ -251,6 +282,29 @@ defmodule OpgewektAgent.Control do
     end
   end
 
+  defp connected?(nil), do: false
+
+  defp connected?(status),
+    do: GenServer.whereis(status) != nil and Status.get(status).connection == :connected
+
+  defp planned_mode(state, battery, input, now) do
+    {decision, stability} =
+      Stability.stabilize(
+        state.stability,
+        Decision.decide(input),
+        state.budget.quarter_start,
+        now
+      )
+
+    decision =
+      decision
+      |> Map.put(:grid_w, grid_target_w(decision, battery, input))
+      |> Map.put(:power_w, Decision.discharge_power_w(decision, input))
+      |> then(&Map.put(&1, :export_w, export_target_w(&1, battery, input)))
+
+    {decision, stability}
+  end
+
   # The controllable battery: active in the config, battery_modes passed,
   # mode_normal mapped
   defp battery(%{"payload" => %{"assets" => assets}}) when is_list(assets) do
@@ -258,7 +312,8 @@ defmodule OpgewektAgent.Control do
       entities = asset["entities"] || %{}
 
       if asset["kind"] == "battery" and "battery_modes" in (asset["passed_tests"] || []) and
-           is_map(entities["mode_normal"]) do
+           is_map(entities["mode_normal"]) and
+           (not SunnyBoy.enabled?(asset) or SunnyBoy.configured?(asset)) do
         modes =
           for {"mode_" <> mode, %{"entity_id" => entity}} <- entities,
               into: %{},
@@ -501,16 +556,24 @@ defmodule OpgewektAgent.Control do
   defp format_a(nil), do: "?"
   defp format_a(amps), do: "#{round(amps)} A"
 
-  defp read(config, battery, state) do
+  defp read(config, battery, state, now) do
     sources = Sources.from_config(config)
-    value = fn kind_or_id, metric -> value(sources, kind_or_id, metric, state) end
-    available? = state.available_fun.()
 
-    %{
-      grid_w: if(available?, do: value.({:kind, "grid_meter"}, "power")),
-      battery_w: if(available?, do: value.({:id, battery.asset["id"]}, "power")),
-      soc: if(available?, do: value.({:id, battery.asset["id"]}, "soc"))
-    }
+    cond do
+      not state.available_fun.() ->
+        %{grid_w: nil, battery_w: nil, soc: nil}
+
+      SunnyBoy.enabled?(battery.asset) ->
+        grid = Enum.find(sources, &(&1.kind == "grid_meter" and &1.metric == "power"))
+        SunnyBoy.Readings.read(grid, battery.asset["entities"], state.state_fun, now)
+
+      true ->
+        %{
+          grid_w: value(sources, {:kind, "grid_meter"}, "power", state),
+          battery_w: value(sources, {:id, battery.asset["id"]}, "power", state),
+          soc: value(sources, {:id, battery.asset["id"]}, "soc", state)
+        }
+    end
   end
 
   defp value(sources, selector, metric, state) do
@@ -596,7 +659,7 @@ defmodule OpgewektAgent.Control do
   defp apply_mode(%{control: "off"} = state, _decision, _battery, _now), do: state
 
   defp apply_mode(%{control: "dry_run"} = state, %{mode: mode} = decision, _battery, _now) do
-    if mode != state.applied do
+    if mode != state.applied or decision[:setpoint_w] != state.written_setpoint_w do
       Logger.info(
         "dry_run: would put the battery in #{mode}#{target_text(decision)} (#{decision.reason})"
       )
@@ -604,22 +667,24 @@ defmodule OpgewektAgent.Control do
       record(state, "battery_mode_changed", mode_payload(state.applied, decision, true), "info")
     end
 
-    %{state | applied: mode}
+    %{state | applied: mode, written_setpoint_w: decision[:setpoint_w]}
   end
 
   defp apply_mode(state, %{mode: mode} = decision, battery, now) do
     changed? = mode != state.applied
-    # Normal only undoes what the box did itself
-    untouched? = is_nil(state.applied) and mode == "normal"
+    # For direct power, normal actively balances P1 even at startup.
+    direct? = is_integer(decision[:setpoint_w])
+    untouched? = not direct? and is_nil(state.applied) and mode == "normal"
 
     keepalive? =
-      mode != "normal" and not is_nil(state.written_at) and
+      (mode != "normal" or direct?) and not is_nil(state.written_at) and
         DateTime.diff(now, state.written_at) >= @keepalive_s
 
     # A grid target that moved (the quarter hour's room changed) is written
     # at once, not only with the keep-alive
     target_moved? =
-      moved?(decision[:grid_w], state.written_grid_w) or
+      (direct? and decision.setpoint_w != state.written_setpoint_w) or
+        moved?(decision[:grid_w], state.written_grid_w) or
         moved?(decision[:power_w], state.written_power_w) or
         moved?(decision[:export_w], state.written_export_w)
 
@@ -644,8 +709,14 @@ defmodule OpgewektAgent.Control do
     entity = battery.entities[mode]
 
     # A restart puts the battery back in normal
-    restore = if mode == "normal", do: nil, else: %{"entity_id" => battery.entities["normal"]}
-    :ok = Store.put(state.store, :restore, restore)
+    restore =
+      if mode != "normal" or (decision[:setpoint_w] || 0) != 0,
+        do: %{"entity_id" => battery.entities["normal"]}
+
+    # Direct power can change every two seconds. Avoid rewriting the same
+    # restart instruction to the box’s storage on each adjustment.
+    if Store.get(state.store, :restore) != restore,
+      do: :ok = Store.put(state.store, :restore, restore)
 
     case run_mode(state, entity, decision) do
       :ok ->
@@ -666,7 +737,8 @@ defmodule OpgewektAgent.Control do
             written_at: now,
             written_grid_w: decision[:grid_w],
             written_power_w: decision[:power_w],
-            written_export_w: decision[:export_w]
+            written_export_w: decision[:export_w],
+            written_setpoint_w: decision[:setpoint_w]
         }
 
       {:error, reason} ->
@@ -676,10 +748,10 @@ defmodule OpgewektAgent.Control do
   end
 
   # A mode script with the grid target as its field `grid_w`, the discharge
-  # power as `power_w` and the export target as `export_w`, when there are
+  # power as `power_w`, export as `export_w` or direct power as `setpoint_w`.
   defp run_mode(state, entity, decision) do
     variables =
-      for key <- [:grid_w, :power_w, :export_w],
+      for key <- [:grid_w, :power_w, :export_w, :setpoint_w],
           is_number(decision[key]),
           into: %{},
           do: {Atom.to_string(key), decision[key]}
@@ -688,6 +760,8 @@ defmodule OpgewektAgent.Control do
       do: state.activate.(entity, variables),
       else: state.activate.(entity)
   end
+
+  defp target_text(%{setpoint_w: w}), do: " at #{w} W (+ discharge)"
 
   defp target_text(%{grid_w: grid_w}) when is_number(grid_w),
     do: " to a grid target of #{grid_w} W"
@@ -766,10 +840,11 @@ defmodule OpgewektAgent.Control do
       control: state.control,
       edge_mode: decision.edge_mode,
       battery_mode:
-        if(is_number(decision[:grid_w]),
-          do: "#{decision.mode} (grid #{decision.grid_w} W)",
-          else: decision.mode
-        ),
+        cond do
+          is_number(decision[:setpoint_w]) -> decision.mode <> target_text(decision)
+          is_number(decision[:grid_w]) -> "#{decision.mode} (grid #{decision.grid_w} W)"
+          true -> decision.mode
+        end,
       battery_reason: decision.reason,
       quarter_import_wh: round(input.used_wh),
       quarter_limit_wh: if(is_number(input.cap_w), do: round(Budget.limit_wh(input.cap_w)))

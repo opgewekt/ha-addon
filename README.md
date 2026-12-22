@@ -30,12 +30,15 @@ ready-made configuration per inverter family, to put in Home Assistant's
 | File | Inverter | Modes |
 |------|----------|-------|
 | `control/sma-smart-energy.yaml` | SMA Sunny Tripower Smart Energy (hybrid), Modbus TCP | normal, hold_discharge, charge (to a grid target), hold_charge, discharge (to an export target) |
+| [`control/sma-sunny-boy-smart-energy.yaml`](docs/sunny-boy.md) | SMA Sunny Boy Smart Energy (SBSE), Modbus TCP and P1 | normal (local self-consumption), hold_discharge, charge, hold_charge, discharge |
 | `control/solinteg.yaml` | Solinteg hybrid (MHT series), through an existing Modbus hub | normal, hold_discharge, charge (to a grid target), discharge (at a set power) |
 
 A `charge` script that holds a grid import target takes it as the field
 `grid_w` (W); the add-on passes it when the battery's specs have
 `charges_to_grid_target` set, and resends it with the keep-alive and when
-it moves by 250 W or more. Other charge scripts are run without fields.
+it moves by 250 W or more. The `sma_sbse` adapter instead passes
+`setpoint_w` to every mode (negative charges, positive discharges).
+Other charge scripts are run without fields.
 
 The scripts are named `script.opgewekt_*`; only scripts with that prefix
 are reported in the inventory. Writing tests (`battery_modes`) and, later,
@@ -88,6 +91,7 @@ open http://localhost:8099        # the status page with the claim code
 | `OpgewektAgent.HA.Updates` | Home Assistant's `update.*` entities (Core, OS, add-ons, firmware) for the platform's version history |
 | `OpgewektAgent.UpdateInstall` | Installs an update the platform asks for (`update.install`, with a backup when supported) |
 | `OpgewektAgent.HA.Reading` | Single states or two same-unit sensors (`entity_ids`, `add` or `subtract`) to platform units; scale and invert after arithmetic, missing either input means no reading |
+| `OpgewektAgent.Control.SunnyBoy` | [Sunny Boy: 2 s P1 checks, export correction and plan limits](docs/sunny-boy.md) |
 | `OpgewektAgent.Status`, `.Status.Page` | The status page through Home Assistant ingress (port 8099) |
 
 ## Releasing

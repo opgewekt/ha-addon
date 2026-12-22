@@ -848,6 +848,9 @@ defmodule OpgewektAgent.Platform.Link do
     Keyword.merge(
       [
         activate: socket.assigns.activate,
+        activate_with: &OpgewektAgent.HA.activate/2,
+        min_soc:
+          get_in(Store.get(socket.assigns.store, :config), ["payload", "safety", "min_soc_pct"]),
         set_number: socket.assigns.set_number,
         switch: socket.assigns.switch,
         state_fun: state_fun,
