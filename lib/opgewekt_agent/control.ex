@@ -52,7 +52,8 @@ defmodule OpgewektAgent.Control do
   Leaves an asset alone while a commissioning test runs on it (brief
   section 5); `resume/2` takes it back.
   """
-  def pause(server \\ __MODULE__, asset_id), do: GenServer.cast(server, {:pause, asset_id})
+  def pause(server \\ __MODULE__, asset_id),
+    do: GenServer.call(server, {:pause, asset_id}, 40_000)
 
   @doc "Takes an asset back after its test; it starts again from normal."
   def resume(server \\ __MODULE__, asset_id), do: GenServer.cast(server, {:resume, asset_id})
@@ -113,6 +114,7 @@ defmodule OpgewektAgent.Control do
       written_power_w: nil,
       written_export_w: nil,
       written_setpoint_w: nil,
+      sbse_startup: nil,
       decision: nil,
       edge_mode: nil,
       grid_seen_at: now,
@@ -157,20 +159,16 @@ defmodule OpgewektAgent.Control do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  @impl true
-  def handle_cast({:pause, asset_id}, state) do
-    Logger.info("Control leaves #{asset_id} alone during its test")
-    {:noreply, %{state | paused: MapSet.put(state.paused, asset_id)}}
-  end
-
   # After a test the device is back in its normal state (the battery in
   # normal, the car's current as before): start from there
+  @impl true
   def handle_cast({:resume, asset_id}, state) do
     state = %{
       state
       | paused: MapSet.delete(state.paused, asset_id),
         applied: if(state.applied, do: "normal"),
         written_setpoint_w: nil,
+        sbse_startup: nil,
         stability: %Stability{},
         ev: %{state.ev | last_write_at: state.now_fun.()}
     }
@@ -179,6 +177,12 @@ defmodule OpgewektAgent.Control do
   end
 
   @impl true
+  def handle_call({:pause, asset_id}, _from, state) do
+    # Drain any in-flight control write before commissioning starts.
+    Logger.info("Control leaves #{asset_id} alone during its test")
+    {:reply, :ok, %{state | paused: MapSet.put(state.paused, asset_id)}}
+  end
+
   def handle_call(:tick, _from, state) do
     state = cycle(state)
     {:reply, state.decision, state}
@@ -225,6 +229,7 @@ defmodule OpgewektAgent.Control do
           state
           | edge_mode: nil,
             decision: nil,
+            sbse_startup: nil,
             budget: Budget.add(state.budget, grid_w, now),
             last_grid_w: grid_w,
             idle_estimate: grid_w
@@ -254,7 +259,9 @@ defmodule OpgewektAgent.Control do
           grid_target: battery.grid_target
         }
 
-        {decision, stability} =
+        asset_id = battery.asset["id"]
+
+        {decision, stability, startup} =
           if SunnyBoy.enabled?(battery.asset) do
             # A cached selling/charging slot must not survive loss of the link.
             input = if connected?(state.status), do: input, else: %{input | slot: nil}
@@ -266,19 +273,38 @@ defmodule OpgewektAgent.Control do
               now: now
             }
 
-            {SunnyBoy.decide(battery.asset, input, readings, feedback), stability}
+            phase =
+              case state.sbse_startup do
+                {^asset_id, phase} -> phase
+                _ -> nil
+              end
+
+            {decision, phase} = SunnyBoy.cycle(battery.asset, input, readings, feedback, phase)
+            {decision, stability, if(phase, do: {asset_id, phase})}
           else
-            planned_mode(state, battery, input, now)
+            {decision, stability} = planned_mode(state, battery, input, now)
+            {decision, stability, nil}
           end
 
-        paused? = battery.asset["id"] in state.paused
+        paused? = paused?(state, asset_id, "battery_modes")
 
         %{state | stability: if(paused?, do: state.stability, else: stability)}
         |> edge_events(decision)
         |> guard_event(decision, input)
-        |> then(&if(paused?, do: &1, else: apply_mode(&1, decision, battery, now)))
+        |> then(&if(paused?, do: &1, else: apply_battery(&1, decision, battery, now, startup)))
         |> Map.put(:decision, decision)
         |> report(decision, input)
+    end
+  end
+
+  defp apply_battery(state, decision, battery, now, startup) do
+    state = apply_mode(state, decision, battery, now)
+    # Start the clock only on a successful write. A timeout must keep
+    # requesting idle even if HA rejected the stop.
+    if state.written_setpoint_w == decision[:setpoint_w] or match?({_, {:cooldown, _}}, startup) do
+      %{state | sbse_startup: startup}
+    else
+      state
     end
   end
 
@@ -368,10 +394,15 @@ defmodule OpgewektAgent.Control do
 
   defp charger(_config), do: nil
 
+  # A restarted controller must also respect pending stop verification.
+  defp paused?(state, id, type) do
+    id in state.paused or match?(%{"test_type" => ^type}, Store.get(state.store, :test_restore))
+  end
+
   defp ev_cycle(state, config, now) do
     charger = charger(config)
 
-    if charger && charger["id"] in state.paused,
+    if charger && paused?(state, charger["id"], "ev_current_limit"),
       do: %{state | ev_live: nil},
       else: ev_cycle(state, config, charger, now)
   end

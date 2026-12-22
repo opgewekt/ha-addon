@@ -25,6 +25,7 @@ defmodule OpgewektAgent.Platform.Link do
   require Logger
 
   alias OpgewektAgent.{Identity, Status, Store}
+  alias OpgewektAgent.Commissioning.SunnyBoyIdle
   alias OpgewektAgent.Platform.{Outbox, Registration, Session}
 
   @reconnect_after_msec [1_000, 2_000, 5_000, 10_000, 30_000, 60_000]
@@ -70,6 +71,7 @@ defmodule OpgewektAgent.Platform.Link do
         unavailable_attempts: 0,
         reregistering?: false,
         tests: %{},
+        idle_check: nil,
         telemetry: Keyword.get(opts, :telemetry, OpgewektAgent.Telemetry),
         events: Keyword.get(opts, :events, OpgewektAgent.Events),
         # channel => %{ref, id, timer} while a message waits for its reply
@@ -77,6 +79,7 @@ defmodule OpgewektAgent.Platform.Link do
         reply_timeout_ms: Keyword.get(opts, :reply_timeout_ms, @reply_timeout_ms),
         state_fun: Keyword.get(opts, :state_fun, &OpgewektAgent.HA.state/1),
         available_fun: Keyword.get(opts, :available_fun, &OpgewektAgent.HA.available?/0),
+        battery_reports: Keyword.get(opts, :battery_reports, &OpgewektAgent.HA.battery_reports/1),
         updates_fun: Keyword.get(opts, :updates_fun, &OpgewektAgent.HA.updates/0),
         solar_forecast_fun:
           Keyword.get(opts, :solar_forecast_fun, fn -> OpgewektAgent.SolarForecast.latest() end),
@@ -114,6 +117,7 @@ defmodule OpgewektAgent.Platform.Link do
       control: socket.assigns.options.control
     })
 
+    remember_interrupted(socket.assigns.store)
     socket = socket |> assign(:hardware_id, hardware_id) |> restore_device()
 
     case Store.get(socket.assigns.store, :credentials) do
@@ -427,7 +431,9 @@ defmodule OpgewektAgent.Platform.Link do
   # Home Assistant's states arrived, or its inventory or updates changed
   def handle_info({:home_assistant, event}, socket)
       when event in [:ha_ready, :inventory_changed, :updates_changed] do
-    socket = if event == :ha_ready, do: restore_device(socket), else: socket
+    socket =
+      if event == :ha_ready and not writing?(socket), do: restore_device(socket), else: socket
+
     action = if event == :updates_changed, do: :send_updates, else: :send_inventory
 
     if socket.assigns.session && joined?(socket, Session.topic(socket.assigns.session)),
@@ -454,12 +460,19 @@ defmodule OpgewektAgent.Platform.Link do
       {test_id, test} ->
         Process.demonitor(ref, [:flush])
 
-        # The test ended in normal already; once more, and forget the
-        # restore. A car the test didn't start isn't stopped
         socket =
-          if result["started"] == false,
-            do: put_back(socket, Map.delete(test.restore, "switch_off")),
-            else: restore_device(socket)
+          cond do
+            test.restore["sbse"] &&
+                (result["idle_verified"] == true or result["reason"] == "missing_power_reports") ->
+              # Already verified by the runner, or declined before any write.
+              release_test(socket, test.restore)
+
+            result["started"] == false ->
+              put_back(socket, Map.delete(test.restore, "switch_off"))
+
+            true ->
+              restore_device(socket)
+          end
 
         {:noreply, finish_mode_test(socket, test_id, status, result)}
 
@@ -511,6 +524,23 @@ defmodule OpgewektAgent.Platform.Link do
 
       nil ->
         {:noreply, socket}
+    end
+  end
+
+  def handle_info({:verify_idle, token}, %{assigns: %{idle_check: {token, proof}}} = socket) do
+    restore = Store.get(socket.assigns.store, :test_restore)
+
+    reports =
+      if socket.assigns.available_fun.(),
+        do: socket.assigns.battery_reports.(restore["sbse"]),
+        else: %{}
+
+    proof = SunnyBoyIdle.observe(proof, restore["sbse"], reports, DateTime.utc_now())
+
+    if proof.confirmed? do
+      {:noreply, release_test(socket, restore)}
+    else
+      {:noreply, verify_later(socket, proof)}
     end
   end
 
@@ -726,72 +756,24 @@ defmodule OpgewektAgent.Platform.Link do
   end
 
   defp perform_one({:run_mode_test, %{"test_id" => test_id} = run}, socket) do
-    alias OpgewektAgent.Commissioning.{BatteryModes, EvCurrentLimit}
+    cond do
+      Map.has_key?(socket.assigns.tests, test_id) ->
+        socket
 
-    # What puts the device back: the battery's normal mode, or the car's
-    # current as it is now
-    prepared =
-      case run["test_type"] do
-        "ev_current_limit" ->
-          with {:ok, entity} <- EvCurrentLimit.prepare(run) do
-            case number_state(socket, entity) do
-              nil ->
-                {:error, "no_current_limit"}
+      writing?(socket) or not is_nil(Store.get(socket.assigns.store, :test_restore)) ->
+        finish_mode_test(socket, test_id, "failed", %{"reason" => "commissioning_busy"})
 
-              value ->
-                restore = %{"entity_id" => entity, "value" => round(value)}
-
-                # A car the test starts is stopped again, also after a restart
-                restore =
-                  case EvCurrentLimit.start_switch(run, socket.assigns.state_fun) do
-                    nil -> restore
-                    switch -> Map.put(restore, "switch_off", switch)
-                  end
-
-                {:ok, EvCurrentLimit, restore}
-            end
-          end
-
-        _ ->
-          with {:ok, normal, _modes} <- BatteryModes.prepare(run),
-               do: {:ok, BatteryModes, %{"entity_id" => normal}}
-      end
-
-    case prepared do
-      {:ok, runner, restore} ->
-        # If the box restarts mid-test, the device is put back on start
-        :ok = Store.put(socket.assigns.store, :restore, restore)
-        asset_id = run["asset_id"] || get_in(run, ["asset", "id"])
-        control(socket, :pause, asset_id)
-        opts = mode_test_opts(socket, run)
-
-        task =
-          Task.Supervisor.async_nolink(socket.assigns.task_supervisor, fn ->
-            runner.run(run, opts)
-          end)
-
-        tests =
-          Map.put(socket.assigns.tests, test_id, %{
-            task: task,
-            restore: restore,
-            asset_id: asset_id
-          })
-
-        assign(socket, :tests, tests)
-
-      {:error, reason} ->
-        finish_mode_test(socket, test_id, "failed", %{"reason" => reason})
+      true ->
+        start_mode_test(socket, run)
     end
   end
 
   defp perform_one({:cancel_test, test_id}, socket) do
     socket =
       case socket.assigns.tests[test_id] do
-        %{task: task, restore: restore} = test ->
+        %{task: task, restore: restore} ->
           Task.shutdown(task, :brutal_kill)
-          socket = put_back(socket, restore)
-          control(socket, :resume, test[:asset_id])
-          socket
+          put_back(socket, restore)
 
         _ ->
           socket
@@ -831,10 +813,109 @@ defmodule OpgewektAgent.Platform.Link do
 
   ## Battery modes
 
+  defp writing?(socket),
+    do: Enum.any?(socket.assigns.tests, fn {_, test} -> Map.has_key?(test, :task) end)
+
+  defp start_mode_test(socket, %{"test_id" => test_id} = run) do
+    alias OpgewektAgent.Commissioning.{BatteryModes, EvCurrentLimit}
+
+    # What puts the device back: the battery's normal mode, or the car's
+    # current as it is now
+    prepared =
+      case run["test_type"] do
+        "ev_current_limit" ->
+          with {:ok, entity} <- EvCurrentLimit.prepare(run) do
+            case number_state(socket, entity) do
+              nil ->
+                {:error, "no_current_limit"}
+
+              value ->
+                restore = %{"entity_id" => entity, "value" => round(value)}
+
+                # A car the test starts is stopped again, also after a restart
+                restore =
+                  case EvCurrentLimit.start_switch(run, socket.assigns.state_fun) do
+                    nil -> restore
+                    switch -> Map.put(restore, "switch_off", switch)
+                  end
+
+                {:ok, EvCurrentLimit, restore}
+            end
+          end
+
+        _ ->
+          with {:ok, normal, _modes} <- BatteryModes.prepare(run),
+               do: {:ok, BatteryModes, %{"entity_id" => normal}}
+      end
+
+    case prepared do
+      {:ok, runner, restore} ->
+        # If the box restarts mid-test, the device is put back on start
+        asset_id = run["asset_id"] || get_in(run, ["asset", "id"])
+
+        restore =
+          Map.merge(restore, %{
+            "test_type" => run["test_type"],
+            "test_id" => test_id,
+            "asset_id" => asset_id
+          })
+
+        restore =
+          if runner == BatteryModes and get_in(run, ["asset", "adapter"]) == "sma_sbse" do
+            Map.put(
+              restore,
+              "sbse",
+              Map.take(run["asset"]["entities"], ~w(power_charge power_discharge))
+            )
+          else
+            restore
+          end
+
+        :ok = Store.put(socket.assigns.store, :test_restore, restore)
+        control(socket, :pause, asset_id)
+        opts = mode_test_opts(socket, run) |> owned_writes(self())
+
+        task =
+          Task.Supervisor.async_nolink(socket.assigns.task_supervisor, fn ->
+            runner.run(run, opts)
+          end)
+
+        tests =
+          Map.put(socket.assigns.tests, test_id, %{
+            task: task,
+            restore: restore
+          })
+
+        assign(socket, :tests, tests)
+
+      {:error, reason} ->
+        finish_mode_test(socket, test_id, "failed", %{"reason" => reason})
+    end
+  end
+
+  # A supervised task can outlive a crashed link. Only the replacement
+  # link may restore the device; the old task must never write again.
+  defp owned_writes(opts, owner) do
+    for {key, fun} <- opts do
+      case key do
+        :activate ->
+          {key, fn id -> if Process.alive?(owner), do: fun.(id), else: {:error, :orphan} end}
+
+        k when k in [:activate_with, :set_number, :switch] ->
+          {key,
+           fn id, arg -> if Process.alive?(owner), do: fun.(id, arg), else: {:error, :orphan} end}
+
+        _ ->
+          {key, fun}
+      end
+    end
+  end
+
   defp mode_test_opts(socket, run) do
     asset = Map.put_new(run["asset"] || %{}, "id", run["asset_id"] || "asset")
     sources = OpgewektAgent.Telemetry.Sources.from_config(%{"payload" => %{"assets" => [asset]}})
     state_fun = socket.assigns.state_fun
+    safety = get_in(Store.get(socket.assigns.store, :config), ["payload", "safety"]) || %{}
 
     reading = fn metric ->
       fn ->
@@ -849,8 +930,10 @@ defmodule OpgewektAgent.Platform.Link do
       [
         activate: socket.assigns.activate,
         activate_with: &OpgewektAgent.HA.activate/2,
-        min_soc:
-          get_in(Store.get(socket.assigns.store, :config), ["payload", "safety", "min_soc_pct"]),
+        min_soc: safety["min_soc_pct"],
+        cap_w: safety["max_grid_import_w"],
+        available?: socket.assigns.available_fun,
+        battery_reports: socket.assigns.battery_reports,
         set_number: socket.assigns.set_number,
         switch: socket.assigns.switch,
         state_fun: state_fun,
@@ -887,11 +970,6 @@ defmodule OpgewektAgent.Platform.Link do
   defp control(_socket, _action, _asset_id), do: :ok
 
   defp finish_mode_test(socket, test_id, status, result) do
-    case socket.assigns.tests[test_id] do
-      %{asset_id: asset_id} -> control(socket, :resume, asset_id)
-      _ -> :ok
-    end
-
     socket = assign(socket, :tests, Map.delete(socket.assigns.tests, test_id))
     result = %{"test_id" => test_id, "status" => status, "result" => result}
     {session, actions} = Session.test_finished(socket.assigns.session, result)
@@ -901,7 +979,7 @@ defmodule OpgewektAgent.Platform.Link do
   # Puts the device back now; remembers it for after a restart until it
   # worked
   defp put_back(socket, restore) do
-    :ok = Store.put(socket.assigns.store, :restore, restore)
+    :ok = Store.put(socket.assigns.store, :test_restore, restore)
     restore_device(socket)
   end
 
@@ -909,8 +987,12 @@ defmodule OpgewektAgent.Platform.Link do
   # its normal mode, or the car's current back to what it was, as soon as
   # Home Assistant can take it
   defp restore_device(socket) do
-    with %{"entity_id" => entity_id} = restore <- Store.get(socket.assigns.store, :restore),
-         true <- socket.assigns.available_fun.() do
+    test = Store.get(socket.assigns.store, :test_restore)
+    restore = test || Store.get(socket.assigns.store, :restore)
+
+    if restore && socket.assigns.available_fun.() do
+      entity_id = restore["entity_id"]
+
       result =
         case restore do
           %{"value" => value} ->
@@ -922,16 +1004,56 @@ defmodule OpgewektAgent.Platform.Link do
         end
 
       case result do
+        :ok when is_map_key(restore, "sbse") ->
+          Logger.warning("SBSE control paused until two fresh idle reports arrive")
+          verify_later(socket, SunnyBoyIdle.new(DateTime.utc_now()))
+
+        :ok when not is_nil(test) ->
+          release_test(socket, restore)
+
         :ok ->
-          Logger.info("#{entity_id} put back after a test")
           :ok = Store.put(socket.assigns.store, :restore, nil)
+          socket
 
         {:error, reason} ->
           Logger.error("Can't put #{entity_id} back after a test: #{inspect(reason)}")
+          assign(socket, :idle_check, nil)
       end
+    else
+      socket
     end
+  end
 
-    socket
+  defp verify_later(socket, proof) do
+    token = make_ref()
+    Process.send_after(self(), {:verify_idle, token}, 2_000)
+    assign(socket, :idle_check, {token, proof})
+  end
+
+  defp release_test(socket, restore) do
+    :ok = Store.put(socket.assigns.store, :test_restore, nil)
+    control(socket, :resume, restore["asset_id"])
+    assign(socket, :idle_check, nil)
+  end
+
+  # A replay after a crash must not repeat a device test, even when the
+  # interrupted restore succeeds before the platform reconnects.
+  defp remember_interrupted(store) do
+    case Store.get(store, :test_restore) do
+      %{"test_id" => id} ->
+        tests = Store.get(store, :tests) || %{}
+
+        result = %{
+          "test_id" => id,
+          "status" => "failed",
+          "result" => %{"reason" => "interrupted"}
+        }
+
+        :ok = Store.put(store, :tests, Map.put_new(tests, id, result))
+
+      _ ->
+        :ok
+    end
   end
 
   defp switch_off(_socket, nil), do: :ok

@@ -31,7 +31,7 @@ defmodule OpgewektAgent.HA do
 
   require Logger
 
-  alias OpgewektAgent.HA.{Inventory, Updates}
+  alias OpgewektAgent.HA.{BatteryReports, Inventory, Updates}
   alias OpgewektAgent.Status
 
   @table __MODULE__.States
@@ -153,6 +153,15 @@ defmodule OpgewektAgent.HA do
     :exit, _ -> {:error, :unavailable}
   end
 
+  @doc "Live battery reports for commissioning, or an empty map on any failure."
+  def battery_reports(entities) do
+    BatteryReports.read(entities, fn command ->
+      GenServer.call(__MODULE__, {:battery_reports, command}, 1_500)
+    end)
+  catch
+    :exit, _ -> %{}
+  end
+
   @doc "The Home Assistant version, or nil."
   def version do
     GenServer.call(__MODULE__, :version)
@@ -239,6 +248,14 @@ defmodule OpgewektAgent.HA do
     {:noreply, start_call(state, from, :service, command)}
   end
 
+  def handle_call({:battery_reports, command}, from, state) do
+    if state.synced? and not is_nil(state.websocket) do
+      {:noreply, start_call(state, from, :battery_reports, command)}
+    else
+      {:reply, {:error, :unavailable}, state}
+    end
+  end
+
   def handle_call({:command, _command}, _from, %{synced?: false} = state),
     do: {:reply, {:error, :unavailable}, state}
 
@@ -262,9 +279,10 @@ defmodule OpgewektAgent.HA do
 
   def handle_info({:call_timeout, id}, state) do
     case Map.pop(state.calls, id) do
-      {{from, _timer, _kind}, calls} ->
+      {{from, _timer, kind}, calls} ->
         GenServer.reply(from, {:error, :timeout})
-        {:noreply, %{state | calls: calls}}
+        state = %{state | calls: calls}
+        {:noreply, if(kind == :battery_reports, do: unsubscribe(state, id), else: state)}
 
       {nil, _calls} ->
         {:noreply, state}
@@ -464,6 +482,25 @@ defmodule OpgewektAgent.HA do
     state
   end
 
+  # render_template is a subscription. Its success reply only acknowledges
+  # setup. Consume exactly the first render, then close the subscription.
+  defp handle_message(%{"type" => "result", "id" => id, "success" => true}, state)
+       when elem(:erlang.map_get(id, state.calls), 2) == :battery_reports,
+       do: state
+
+  defp handle_message(%{"type" => "event", "id" => id} = message, state)
+       when elem(:erlang.map_get(id, state.calls), 2) == :battery_reports do
+    {{from, timer, _}, calls} = Map.pop(state.calls, id)
+    Process.cancel_timer(timer)
+
+    case message["event"] do
+      %{"result" => result} -> GenServer.reply(from, {:ok, result})
+      _ -> GenServer.reply(from, {:error, :render_failed})
+    end
+
+    unsubscribe(%{state | calls: calls}, id)
+  end
+
   # The result of a service call or command
   defp handle_message(%{"id" => id, "type" => "result"} = message, state)
        when is_map_key(state.calls, id) do
@@ -513,7 +550,15 @@ defmodule OpgewektAgent.HA do
   defp handle_message(_message, state), do: state
 
   defp compact(state),
-    do: Map.take(state, ["entity_id", "state", "attributes", "last_changed", "last_updated"])
+    do:
+      Map.take(state, [
+        "entity_id",
+        "state",
+        "attributes",
+        "last_changed",
+        "last_updated",
+        "last_reported"
+      ])
 
   @doc false
   # The commands sent right after authenticating, ids increasing
@@ -580,10 +625,15 @@ defmodule OpgewektAgent.HA do
     end
   end
 
+  defp unsubscribe(state, id) do
+    send_command(state, %{"type" => "unsubscribe_events", "subscription" => id})
+  end
+
   # Sends a command whose result a caller waits for
   defp start_call(state, from, kind, command) do
     id = state.next_id
-    timer = Process.send_after(self(), {:call_timeout, id}, 30_000)
+    timeout = if kind == :battery_reports, do: 1_000, else: 30_000
+    timer = Process.send_after(self(), {:call_timeout, id}, timeout)
     send_command(%{state | calls: Map.put(state.calls, id, {from, timer, kind})}, command)
   end
 

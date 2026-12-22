@@ -41,8 +41,12 @@ it moves by 250 W or more. The `sma_sbse` adapter instead passes
 Other charge scripts are run without fields.
 
 The scripts are named `script.opgewekt_*`; only scripts with that prefix
-are reported in the inventory. Writing tests (`battery_modes`) and, later,
-the control loop run only with the add-on option `control` set to `on`.
+are reported in the inventory. Writing tests (`battery_modes` and
+`ev_current_limit`) and the control loop run only with the add-on option
+`control` set to `on`. Only one writing test can own the box at a time.
+An unresolved test restore blocks further writing tests and keeps the
+corresponding controller paused across restarts. For SBSE, see the
+[power reporting requirements](docs/sunny-boy.md#supervised-commissioning).
 
 ## Development
 
