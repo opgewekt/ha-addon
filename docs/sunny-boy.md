@@ -36,7 +36,7 @@ on site. Verify the installed add-on separately during commissioning.
    (10% default). Validate the HA configuration, restart and verify
    `sensor.opgewekt_sbse_soc` matches the battery. If HA assigned a
    different ID, correct it before use.
-4. Use add-on 0.22.0 or later. In the portal set the battery's
+4. Use add-on 0.22.1 or later. In the portal set the battery's
    integration to `sma_sbse`, disable **Charges to a grid target**, and
    set the actual power limits, hardware SOC floor and site safety limits.
    Map P1 **grid meter** power as import minus export (scale 1000 for
@@ -49,7 +49,10 @@ on site. Verify the installed add-on separately during commissioning.
    availability. With enough SOC for both directions and at least 500 W
    plus losses of import headroom, supervise the `battery_modes` test
    with control on. It requests up to 500 W each way; hold and restore
-   request zero. A passing test enables control; run only when ready.
+   request zero. Each step lasts 60 s. Non-normal commands refresh at
+   30 s. To allow for standby wake-up, power readings are judged from
+   40 s onward, including the sample at 40 s. A passing test enables
+   control; run only when ready.
    Verify the P1 response separately to changing load and solar production.
    Stop the loop before manual testing. To request idle, call the normal
    script without fields and check actual power.

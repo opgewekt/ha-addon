@@ -7,8 +7,8 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
 
   Per step the mode's script runs, again every 30 s while the step lasts
   (the keep-alive the control loop will use too). The battery's power is
-  read every 2 s; the first 20 s are for the inverter and Home Assistant to
-  catch up, the rest is judged. Power is positive while charging (the
+  read every 2 s. Judge readings from 20 s onward, or from 40 s on Sunny
+  Boy to allow for standby wake-up. Power is positive while charging (the
   platform's convention); within ±100 W the battery counts as idle:
 
   | Mode | Passes when every judged reading is |
@@ -83,7 +83,7 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
   @doc "Runs the test; returns the `result` map and the status."
   @spec run(map(), keyword()) :: {String.t(), map()}
   def run(run, opts) do
-    opts = Keyword.merge(defaults(), opts)
+    opts = Keyword.merge(defaults(run["asset"]), opts)
 
     case prepare(run) do
       {:ok, normal, modes} ->
@@ -134,10 +134,10 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
     end
   end
 
-  defp defaults do
+  defp defaults(asset) do
     [
       step_ms: 60_000,
-      settle_ms: 20_000,
+      settle_ms: if(SunnyBoy.enabled?(asset), do: 40_000, else: 20_000),
       sample_ms: 2_000,
       keepalive_ms: 30_000,
       log: fn _ -> :ok end

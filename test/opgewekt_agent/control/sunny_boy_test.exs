@@ -265,6 +265,51 @@ defmodule OpgewektAgent.Control.SunnyBoyTest do
     refute_received {:write, _, _}
   end
 
+  test "commissioning allows a slow wake-up only on Sunny Boy and judges every sample from 40 s" do
+    assert {"passed", %{"charge_min_w" => 522}} = delayed_charge(asset(), 23_000)
+    assert_received {:charge_at, 0}
+    assert_received {:charge_at, 30_000}
+    refute_received {:charge_at, _}
+    assert Process.get(:elapsed) == 60_000
+
+    assert {"passed", _} = delayed_charge(asset(), 40_000)
+
+    # A single idle reading at 40 s still fails, even if all later readings pass.
+    assert {"failed", %{"reason" => "mode_not_followed: charge"}} =
+             delayed_charge(asset(), 40_001)
+
+    other = Map.delete(asset(), "adapter")
+    assert {"passed", _} = delayed_charge(other, 20_000)
+    assert {"failed", %{"charge" => "failed"}} = delayed_charge(other, 23_000)
+  end
+
+  defp delayed_charge(battery, delay_ms) do
+    activate = fn entity ->
+      if entity == "script.opgewekt_sbse_charge",
+        do: send(self(), {:charge_at, Process.get(:elapsed)})
+
+      :ok
+    end
+
+    BatteryModes.run(%{"asset" => battery},
+      log: fn "Battery mode " <> mode ->
+        Process.put(:mode, mode)
+        Process.put(:elapsed, 0)
+      end,
+      activate: activate,
+      activate_with: fn entity, _ -> activate.(entity) end,
+      sleep: fn ms -> Process.put(:elapsed, Process.get(:elapsed) + ms) end,
+      soc: fn -> {:ok, 50} end,
+      power: fn ->
+        case Process.get(:mode) do
+          "charge" -> {:ok, if(Process.get(:elapsed) >= delay_ms, do: 522, else: 0)}
+          "discharge" -> {:ok, -490}
+          _ -> {:ok, 0}
+        end
+      end
+    )
+  end
+
   test "commissioning asks for signed test pulses, restores idle and refuses low SOC" do
     run = %{"asset" => asset()}
 
