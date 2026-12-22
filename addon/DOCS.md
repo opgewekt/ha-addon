@@ -81,14 +81,19 @@ The **Control** option decides whether the add-on may change anything:
   back. Switch to `on` only during commissioning, on Opgewekt's
   instruction.
 
-With `on`, every 10 seconds the add-on puts the battery in the mode the
-Opgewekt plan wants for the current quarter hour (normal, hold, or
-charging from the grid). Whatever the plan says, it keeps each quarter
-hour's grid import under the installation's maximum (the capacity tariff
-counts quarter-hour averages), never discharges below the minimum charge,
-and gives the battery back to the inverter when there is no plan or the
-readings stop. The panel shows what it is doing; `dry_run` shows the same
-without changing anything.
+With `on`, the add-on checks the battery every 10 seconds (about 2 seconds
+for direct Sunny Boy control) against the current quarter hour's plan.
+It budgets grid import against the installation's quarter-hour maximum
+(the capacity tariff counts quarter-hour averages), checks minimum charge,
+and normally gives the battery back to the inverter when there is no plan
+or the readings stop. On a Sunny Boy configured for direct P1 control, loss
+of the platform connection or plan instead switches to local self-consumption.
+When covering the house, the Sunny Boy leaves a small import margin
+(75 W) and reduces discharge on unexpected export. Meter delays can still
+cause brief exports. Missing or conflicting readings and stale power data
+request idle. If the box or Home Assistant stops sending commands, the
+inverter must have its own tested timeout to idle. The panel shows what
+it is doing; `dry_run` shows the same without changing anything.
 
 The car charges in the windows of the charging schedule in the Opgewekt
 portal. Outside a window the add-on stops a car that charges, also when
@@ -112,9 +117,10 @@ charge, the add-on starts it for the test and stops it again afterwards
 (also after a restart mid-test), so the car is left as it was.
 
 A battery is controlled through a few Home Assistant scripts
-(`script.opgewekt_battery_*`) that Opgewekt provides for your inverter.
-After a test, a cancelled test or a restart, the add-on always puts the
-battery back in its normal mode, where the inverter decides itself.
+(`script.opgewekt_battery_*` or `script.opgewekt_sbse_*`) that Opgewekt
+provides for your inverter. After a test, cancellation or restart, the
+restore command calls normal without a target. For Sunny Boy this requests
+zero battery power until the control loop resumes.
 
 Opgewekt then maps the devices and tests them remotely. Don't change the
 devices' integrations in Home Assistant without telling Opgewekt.

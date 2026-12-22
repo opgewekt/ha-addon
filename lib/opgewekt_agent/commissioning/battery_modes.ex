@@ -24,6 +24,10 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
   The test passes when no step failed and at least one mode other than
   `normal` passed.
 
+  The Sunny Boy adapter requires all five scripts, valid SOC and room for
+  both directions. It fails instead of passing with a skipped direction.
+  Its `:activate_with` callback passes a signed pulse of at most 500 W.
+
   The result is a flat map (the platform stores no nesting):
   `"<mode>" => "ok" | "failed" | "skipped"` and `"<mode>_min_w"`,
   `"<mode>_max_w"` per step, plus `"reason"` when it failed.
@@ -38,6 +42,8 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
     * `:log` - `fn text -> any end` (optional)
     * `:step_ms`, `:settle_ms`, `:sample_ms`, `:keepalive_ms` - timings
   """
+
+  alias OpgewektAgent.Control.SunnyBoy
 
   @modes ~w(hold_discharge charge hold_charge discharge)
   @idle_w 100
@@ -54,6 +60,14 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
   def prepare(run) do
     entities = get_in(run, ["asset", "entities"]) || %{}
 
+    if SunnyBoy.enabled?(run["asset"]) and not SunnyBoy.configured?(run["asset"]) do
+      {:error, "invalid_sbse_mapping"}
+    else
+      prepare_entities(entities)
+    end
+  end
+
+  defp prepare_entities(entities) do
     case {entities["mode_normal"], mapped_modes(entities)} do
       {nil, _} ->
         {:error, "no_normal_mode"}
@@ -74,7 +88,7 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
     case prepare(run) do
       {:ok, normal, modes} ->
         try do
-          steps(normal, modes, opts)
+          steps(normal, modes, test_options(run["asset"], opts))
         after
           # Whatever happened, give the battery back to the inverter
           opts[:activate].(normal)
@@ -82,6 +96,41 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
 
       {:error, reason} ->
         {"failed", %{"reason" => reason}}
+    end
+  end
+
+  # No script defaults to moving energy. Only a supervised commissioning
+  # run asks for a small test pulse, checking SOC before every activation.
+  defp test_options(asset, opts) do
+    if SunnyBoy.enabled?(asset) do
+      specs = asset["specs"]
+      floor = max(opts[:min_soc] || 0, SunnyBoy.floor_pct(specs))
+
+      pulse = fn
+        "script.opgewekt_sbse_charge" -> -trunc(min(500, specs["max_charge_w"]))
+        "script.opgewekt_sbse_discharge" -> trunc(min(500, specs["max_discharge_w"]))
+        _ -> 0
+      end
+
+      activate = fn entity ->
+        watts = pulse.(entity)
+
+        case opts[:soc].() do
+          {:ok, soc} when is_number(soc) and soc >= 0 and soc <= 100 ->
+            if (watts > 0 and soc <= floor) or (watts < 0 and soc >= 98) do
+              {:error, :soc_limit}
+            else
+              opts[:activate_with].(entity, %{"setpoint_w" => watts})
+            end
+
+          _ ->
+            {:error, :missing_soc}
+        end
+      end
+
+      Keyword.put(opts, :activate, activate)
+    else
+      opts
     end
   end
 
@@ -128,6 +177,7 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
         judged = for {at, {:ok, w}} <- samples, at >= opts[:settle_ms], do: w
 
         cond do
+          List.keymember?(samples, :error, 0) -> {:error, "keepalive_failed"}
           length(judged) < 3 -> {:error, "missing_readings"}
           Enum.all?(judged, &expected?(mode, &1)) -> {:ok, {"ok", judged}}
           true -> {:ok, {"failed", judged}}
@@ -149,13 +199,17 @@ defmodule OpgewektAgent.Commissioning.BatteryModes do
   # Readings over the step, as {ms into the step, reading}; the mode is
   # run again every keepalive_ms (not normal: it needs no keep-alive)
   defp watch(mode, entity, opts) do
-    for at <- 0..(opts[:step_ms] - opts[:sample_ms])//opts[:sample_ms] do
-      if at > 0 and mode != "normal" and rem(at, opts[:keepalive_ms]) == 0,
-        do: opts[:activate].(entity)
+    0..(opts[:step_ms] - opts[:sample_ms])//opts[:sample_ms]
+    |> Enum.reduce_while([], fn at, samples ->
+      refresh? = at > 0 and mode != "normal" and rem(at, opts[:keepalive_ms]) == 0
 
-      opts[:sleep].(opts[:sample_ms])
-      {at + opts[:sample_ms], opts[:power].()}
-    end
+      if refresh? and activate(entity, opts) != :ok do
+        {:halt, [{:error, :keepalive_failed}]}
+      else
+        opts[:sleep].(opts[:sample_ms])
+        {:cont, [{at + opts[:sample_ms], opts[:power].()} | samples]}
+      end
+    end)
   end
 
   defp skip?("charge", {:ok, soc}), do: soc >= 98

@@ -1,0 +1,104 @@
+# SMA Sunny Boy Smart Energy (SBSExx-50, 03.16.xx.R), NOT Sunny Tripower.
+# See docs/sunny-boy.md for prerequisites, safety settings and mapping.
+# Set opgewekt_sbse_host in secrets.yaml and check unit ID and limits.
+# Only the two volatile signed power setpoints are written here.
+modbus:
+  - name: opgewekt_sbse
+    type: tcp
+    host: !secret opgewekt_sbse_host
+    port: 502
+    sensors:
+      - name: Opgewekt SBSE SOC
+        unique_id: opgewekt_sbse_soc
+        slave: &sbse_unit 3
+        address: 30845
+        input_type: holding
+        data_type: uint32
+        unit_of_measurement: "%"
+        device_class: battery
+        state_class: measurement
+        scan_interval: 10
+
+script:
+  # Never map this internal writer. Serialize writes from all modes.
+  opgewekt_sbse_write:
+    alias: "Opgewekt: Sunny Boy battery registers"
+    mode: queued
+    max: 2
+    fields:
+      watts:
+        description: Signed battery power (W), positive to discharge
+    sequence:
+      - variables:
+          max_charge_w: 5000
+          max_discharge_w: 5000
+          min_soc_pct: 10
+          soc: "{{ states('sensor.opgewekt_sbse_soc') | float(-1) }}"
+          requested: "{{ watts | default(0) | int(0) }}"
+      - variables:
+          limited: >-
+            {% if soc < 0 or soc > 100 %}
+              0
+            {% elif requested < 0 and soc < 98 %}
+              {{ [requested, -max_charge_w] | max }}
+            {% elif requested > 0 and soc > min_soc_pct %}
+              {{ [requested, max_discharge_w] | min }}
+            {% else %}
+              0
+            {% endif %}
+      # 41467 (maximum) and 41469 (minimum) in one FC16, high word first.
+      - action: modbus.write_register
+        data:
+          hub: opgewekt_sbse
+          slave: *sbse_unit
+          address: 41467
+          value: >-
+            {% set v = (limited | int(0)) % 4294967296 %}
+            {{ [v // 65536, v % 65536, v // 65536, v % 65536] }}
+
+  opgewekt_sbse_normal:
+    alias: "Opgewekt: Sunny Boy normal"
+    mode: single
+    fields: &sbse_fields
+      setpoint_w:
+        description: Signed battery power (W), negative to charge, default idle
+    sequence:
+      - action: script.opgewekt_sbse_write
+        data:
+          watts: "{{ (setpoint_w | default(0) | int(0)) }}"
+
+  opgewekt_sbse_charge:
+    alias: "Opgewekt: Sunny Boy charge"
+    mode: single
+    fields: *sbse_fields
+    sequence:
+      - action: script.opgewekt_sbse_write
+        data:
+          watts: "{{ [(setpoint_w | default(0) | int(0)), 0] | min }}"
+
+  opgewekt_sbse_discharge:
+    alias: "Opgewekt: Sunny Boy discharge"
+    mode: single
+    fields: *sbse_fields
+    sequence:
+      - action: script.opgewekt_sbse_write
+        data:
+          watts: "{{ [(setpoint_w | default(0) | int(0)), 0] | max }}"
+
+  opgewekt_sbse_hold_discharge:
+    alias: "Opgewekt: Sunny Boy hold discharge"
+    mode: single
+    fields: *sbse_fields
+    sequence:
+      - action: script.opgewekt_sbse_write
+        data:
+          watts: "{{ [(setpoint_w | default(0) | int(0)), 0] | min }}"
+
+  opgewekt_sbse_hold_charge:
+    alias: "Opgewekt: Sunny Boy hold charge"
+    mode: single
+    fields: *sbse_fields
+    sequence:
+      - action: script.opgewekt_sbse_write
+        data:
+          watts: "{{ [(setpoint_w | default(0) | int(0)), 0] | max }}"

@@ -512,7 +512,8 @@ defmodule OpgewektAgent.HA do
 
   defp handle_message(_message, state), do: state
 
-  defp compact(state), do: Map.take(state, ["entity_id", "state", "attributes", "last_changed"])
+  defp compact(state),
+    do: Map.take(state, ["entity_id", "state", "attributes", "last_changed", "last_updated"])
 
   @doc false
   # The commands sent right after authenticating, ids increasing
